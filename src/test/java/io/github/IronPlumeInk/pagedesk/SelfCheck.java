@@ -8,6 +8,8 @@ import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 
@@ -65,6 +67,8 @@ public final class SelfCheck {
         ok &= checkBlur();
         ok &= checkPdf();
         ok &= checkSplitTransform();
+        ok &= checkSources();
+        ok &= checkTextLayer();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -344,6 +348,116 @@ public final class SelfCheck {
                     pass ? "PASS" : "FAIL");
             return pass;
         }
+    }
+
+    /**
+     * 多类型输入：目录按自然序、多页 TIFF 逐帧展开、CBZ 按包内名字自然序、
+     * 不支持的格式记警告而不是崩掉。
+     */
+    private static boolean checkSources() throws Exception {
+        Path root = Path.of("build", "selfcheck", "sources");
+        Files.createDirectories(root);
+        GrayImage page = syntheticPage(0, 12, false);
+
+        // 1) 目录：page1/page2/page10 的自然序 + 一个不支持的 .webp
+        Path dir = root.resolve("dir");
+        Files.createDirectories(dir);
+        OutputWriter.write(page, dir.resolve("page10.png"), "png", 1f);
+        OutputWriter.write(page, dir.resolve("page2.png"), "png", 1f);
+        OutputWriter.write(page, dir.resolve("page1.png"), "png", 1f);
+        Files.writeString(dir.resolve("photo.webp"), "x");
+        List<String> dirOrder = new ArrayList<>();
+        Sources dirSrc = new Sources(new Sources.Opts(false, 1, 0, null, true, 150, true));
+        dirSrc.scan(dir, it -> dirOrder.add("p" + it.pageNo() + ":" + it.baseName()));
+        boolean dirPass = dirOrder.equals(List.of("p1:page1", "p2:page2", "p3:page10"))
+                && dirSrc.warnings().size() == 1;
+        System.out.printf("%-12s : 顺序 %s 警告 %d -> %s%n",
+                "目录自然序", dirOrder, dirSrc.warnings().size(), dirPass ? "PASS" : "FAIL");
+
+        // 2) 多页 TIFF：3 帧要出 3 页，页号 1..3
+        Path tif = root.resolve("multi.tif");
+        javax.imageio.ImageWriter tw = javax.imageio.ImageIO
+                .getImageWritersByFormatName("tiff").next();
+        try (javax.imageio.stream.ImageOutputStream ios =
+                     javax.imageio.ImageIO.createImageOutputStream(tif.toFile())) {
+            tw.setOutput(ios);
+            tw.prepareWriteSequence(null);
+            for (int i = 0; i < 3; i++) {
+                tw.writeToSequence(new javax.imageio.IIOImage(
+                        page.toBufferedImage(), null, null), tw.getDefaultWriteParam());
+            }
+            tw.endWriteSequence();
+        } finally {
+            tw.dispose();
+        }
+        List<String> tifOrder = new ArrayList<>();
+        new Sources(new Sources.Opts(false, 1, 0, null, true, 150, true))
+                .scan(tif, it -> tifOrder.add("p" + it.pageNo()));
+        boolean tifPass = tifOrder.equals(List.of("p1", "p2", "p3"));
+        System.out.printf("%-12s : 帧 %s -> %s%n", "多页TIFF", tifOrder, tifPass ? "PASS" : "FAIL");
+
+        // 3) CBZ：包内条目写成 p10/p1/p2，输出要按 p1/p2/p10
+        Path cbz = root.resolve("book.cbz");
+        try (java.util.zip.ZipOutputStream zos =
+                     new java.util.zip.ZipOutputStream(Files.newOutputStream(cbz))) {
+            for (String n : new String[]{"p10.png", "p1.png", "p2.png"}) {
+                zos.putNextEntry(new java.util.zip.ZipEntry(n));
+                javax.imageio.ImageIO.write(page.toBufferedImage(), "png", zos);
+                zos.closeEntry();
+            }
+        }
+        List<String> cbzNames = new ArrayList<>();
+        new Sources(new Sources.Opts(false, 1, 0, null, true, 150, true))
+                .scan(cbz, it -> cbzNames.add(it.pageNo() + ":" + it.baseName()));
+        boolean cbzPass = cbzNames.size() == 3
+                && cbzNames.get(0).startsWith("1:book")
+                && cbzNames.get(2).equals("3:book");
+        System.out.printf("%-12s : %s -> %s%n", "CBZ", cbzNames, cbzPass ? "PASS" : "FAIL");
+
+        return dirPass && tifPass && cbzPass;
+    }
+
+    /** 原生文字层：文字与逐行外框要能按行取到，坐标落回页面点空间。 */
+    private static boolean checkTextLayer() throws Exception {
+        Path pdf = Path.of("build", "selfcheck", "6_native.pdf");
+        Files.createDirectories(pdf.getParent());
+        try (var doc = new org.apache.pdfbox.pdmodel.PDDocument()) {
+            var page = new org.apache.pdfbox.pdmodel.PDPage(
+                    org.apache.pdfbox.pdmodel.common.PDRectangle.A4);
+            doc.addPage(page);
+            try (var cs = new org.apache.pdfbox.pdmodel.PDPageContentStream(doc, page)) {
+                var font = new org.apache.pdfbox.pdmodel.font.PDType1Font(
+                        org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA);
+                cs.setFont(font, 12);
+                cs.beginText();
+                cs.newLineAtOffset(72, 720);
+                cs.showText("Hello layout line one");
+                cs.endText();
+                cs.beginText();
+                cs.newLineAtOffset(72, 700);
+                cs.showText("Second line of the page");
+                cs.endText();
+            }
+            doc.save(pdf.toFile());
+        }
+        List<PdfText.Line> lines;
+        try (var doc = org.apache.pdfbox.Loader.loadPDF(pdf.toFile())) {
+            lines = PdfText.lines(doc, 1);
+        }
+        boolean pass = lines.size() >= 2;
+        if (pass) {
+            PdfText.Line first = lines.get(0);
+            // y 自上向下：基线 720pt（自下向上）= 842-720 = 122pt（自上向下）
+            pass = first.text().contains("Hello")
+                    && Math.abs(first.x0() - 72) <= 2
+                    && first.y1() > 110 && first.y0() < 130;
+            System.out.printf("%-12s : 行数 %d 首行 \"%s\" x0=%.1f y=[%.1f,%.1f] -> %s%n",
+                    "原生文字层", lines.size(), first.text(), first.x0(), first.y0(),
+                    first.y1(), pass ? "PASS" : "FAIL");
+        } else {
+            System.out.printf("%-12s : 行数 %d -> FAIL%n", "原生文字层", lines.size());
+        }
+        return pass;
     }
 
     /**

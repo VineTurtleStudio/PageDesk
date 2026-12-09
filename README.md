@@ -1,6 +1,8 @@
 # PageDesk
 
-扫描件/PDF 逐页转图 + 自动扶正，目标是给 OCR 准备一张**版面可还原、字不吃掉**的灰度页图。
+扫描件/PDF/CBZ 逐页转图 + 自动扶正，目标是给 OCR 准备一张**版面可还原、字不吃掉**的灰度页图。
+
+输入不挑格式：PDF、单图、多页 TIFF、CBZ/ZIP 漫画包、整个图片目录，都走同一条管线；PDF 自带文字层的页会顺手把文字和逐行外框导出来（`text.jsonl`），不必再 OCR 一遍。
 
 这是旧项目 `Java-PDF-Scanner-Enhancer` 的重做版。旧版依赖 JDK 24 + 硬编码路径的 OpenCV dll，本机跑不起来，且纠斜算法把角度量化成 0/±90/180，实际完全没有纠斜效果。新版只用纯 Java 实现算子，单 jar 可跑。
 
@@ -48,9 +50,18 @@ java -jar pagedesk.jar -i book.pdf -o out --to-pdf
 
 # 双页拆分 + 回写 PDF：一本书的完整链路
 java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
+
+# 漫画/CBZ：包内图片按自然序展开成页（p2 排在 p10 前面）
+java -jar pagedesk.jar -i vol01.cbz -o out
+
+# 多页 TIFF（扫描仪常给这种）：一个文件里几帧就是几页
+java -jar pagedesk.jar -i scan_multi.tif -o out
+
+# 一整个素材目录（可含子目录），顺带把里面的 PDF 也展开
+java -jar pagedesk.jar -i D:\scans\book1 -o out -r
 ```
 
-输入可以是 PDF、单张图片，或一个目录（图片逐个处理，PDF 展开成页）。输出命名 `<原名>_p0001.png`（双页拆开后是 `_p0001_1.png` / `_p0001_2.png`），逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
+输入可以是 PDF、单张图片、多页 TIFF/GIF、CBZ/ZIP，或一个目录（里面混着图片和 PDF 也行）。输出命名 `<原名>_p0001.png`（双页拆开后是 `_p0001_1.png` / `_p0001_2.png`），逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
 
 内存峰值约等于"单页 3~4 份灰度图"。压平去背景原本要额外一份整页背景图，现在改成按行流式插值（只留一条横向查找表 + 稀疏的粗网格），600dpi A4 每页省约 70MB。
 
@@ -58,8 +69,9 @@ java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `-i, --input` | 必填 | PDF / 图片 / 目录 |
+| `-i, --input` | 必填 | PDF / 图片 / 多页 TIFF / CBZ / ZIP / 目录 |
 | `-o, --output` | `out` | 输出目录 |
+| `-r, --recursive` | 关 | 输入是目录时连子目录一起扫 |
 | `--profile` | `layout` | `layout` 保版面供 OCR；`scan` 出干净图 |
 | `--dpi` | 300 | PDF 渲染分辨率。OCR 首选 300，小字用 400 |
 | `--max-angle` | 10 | 纠斜搜索范围（度） |
@@ -79,6 +91,7 @@ java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
 | `--skip-existing` | 关 | 输出已存在则跳过，断点续跑 |
 | `--skip-blank` | 关 | 不输出空白页（墨迹 < 0.4%） |
 | `--no-exif` | 关 | 不按 EXIF Orientation 纠正照片方向 |
+| `--no-text-layer` | 关 | 不导出 PDF 自带文字层（默认写 `text.jsonl`） |
 | `--split-spread` | `auto` | 双页摊开自动拆分：`auto` / `off` / `lr`（左先）/ `rl`（右先，日漫） |
 | `--to-pdf` | 关 | 把页图打包回 PDF（`--to-pdf` 即自动命名，也可跟路径） |
 | `--pdf-lossless` | 关 | PDF 内嵌无损 Flate，默认 JPEG |
@@ -87,7 +100,37 @@ java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
 
 退出码：`0` 全部成功，`1` 有页失败，`2` 参数或输入有致命问题（文件不存在、PDF 加锁、密码错等）。
 
-### 处理顺序
+## 输入：五种来源，一条管线
+
+`Sources` 把各种输入统一拆成"一页 + 它的来源信息"，后面的纠斜/压平/拆分不关心它从哪来。
+
+| 来源 | 怎么展开 | 页号与命名 |
+| --- | --- | --- |
+| PDF | PDFBox 按 `--dpi` 灰度渲染，遵守页内 `/Rotate`；`--first-page`/`--last-page` 限范围 | 真实页号，`<原名>_p0001.png` |
+| 单图 | 按帧数展开（多帧 GIF 也一样） | 单帧：`<原名>_p0001.png` |
+| 多页 TIFF | 一个文件 N 帧 = N 页，**逐帧流出**，不把整本攒进内存 | 帧号 1..N |
+| CBZ / ZIP | 包内图片按文件名**自然序**展开，跳过非图片条目 | 顺序号 1..N，原名取包名 |
+| 目录 | 目录内文件按**自然序**排列，可含图片与 PDF，`-r` 递归 | 单帧图片用目录内序号 |
+
+两条排序规则都是**自然序**而非字典序：`page2` 必须排在 `page10` 前面，否则扫描件（page1..page300）的页序会整体错乱，OCR 拼出来的书就是乱的。
+
+目录里混进不认识的格式不会中断整批：记一条警告、继续下一个文件，结尾列进"失败的页"。单张坏图（CMYK JPEG、截断的文件）同理。
+
+## PDF 已有文字层的页
+
+一本书常常是"前半本原生排版、后半本扫描"。原生页面的字是矢量的，纠斜对它没有意义（倾斜恒为 0），但它的文字可以直接拿来用。
+
+- 页里非空白字符 ≥ 20 即认为有文字层，按行导出到 `text.jsonl`，一页每行一条，坐标是 **PDF 页面空间的点**（左上原点，y 向下），与输出图无关——所以裁边、纠斜都不会让它错位。
+- 这类页**不参与空白页判断**：矢量文字渲染出来"墨迹"只有 0.1%，按 0.4% 阈值会被误判成空白页扔掉。
+- 也不进复核清单（"纠斜跳过(置信度不足)"对它是噪音），备注写成 `已有文字层`。
+
+```json
+{"page":"6_native_p0001","page_no":1,"line":1,"x0":72.00,"y0":114.95,"x1":180.05,"y1":121.89,"text":"Hello layout line one"}
+```
+
+注意这层文字**可能来自这本书上一次的 OCR**（扫描件常带旧文字层）。所以这里只做"有什么就导出什么"，是否可信由下游决定；图像侧的纠斜照常执行，不影响文字层坐标。
+
+## 处理顺序
 
 纠斜 → 统计 → 裁边（默认不做）→ 压平 → （可选）中值 → （可选）USM。
 
@@ -203,11 +246,24 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 | 普通 PDF | PDFBox 按 `--dpi` 灰度渲染，遵守页内 `/Rotate` |
 | 加密 PDF | 不给密码时明确提示并退出 2；`--password` 后可正常处理 |
 | 手机拍的 JPEG/TIFF | 读 EXIF Orientation（2~8）自动摆正。ImageIO 读像素时**不会**应用它，不处理就是躺倒的页 |
+| 多页 TIFF | 逐帧展开为多页；EXIF 只读一次、应用到每一帧 |
 | 16 位灰度 TIFF/PNG | 取高字节，不走 `getRGB`——否则线性灰被转成 sRGB，中间调会被抬亮 |
 | 彩色扫描 | 按亮度权重转灰。彩色图表会丢颜色，OCR 场景可接受 |
+| CBZ/ZIP | 直接当页流处理，不用先解压到磁盘 |
 | 损坏/不支持的文件 | 该页记失败、其余页继续；结尾列出失败页 |
 | 空白页 | 默认照常输出；`--skip-blank` 直接跳过，省 OCR 时间 |
 | 长文档中断 | 重跑加 `--skip-existing`，已产出的页不再重复计算 |
+
+明确**不支持**的格式不会静默失败，而是给下一步动作：
+
+| 格式 | 提示 |
+| --- | --- |
+| HEIC / AVIF | JVM 无法解码，请先转 JPG/PNG（iPhone 原图常见） |
+| WebP / JPEG2000 | 缺解码器，转 PNG/TIFF |
+| DjVu | 用 ddjvu 或在线工具导出 PDF/TIFF |
+| CBR / RAR | Java 无内置 RAR 解压，请解压成目录或改存 CBZ |
+| EPUB | 文字型容器，不是扫描页；图册版解包后按图片目录处理 |
+| docx/pptx/xlsx | 先导出成 PDF 再处理 |
 
 跑完会在结尾打印两份清单：
 
@@ -228,6 +284,8 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 - 回写 PDF 时图像流常驻内存，几百页 600dpi 的文档要留意堆大小。
 - 旋转是刚性变换，插值会让字迹轻微软化；角度 <0.15° 不做旋转正是为了避开这一点。
 - 不内置 OCR。它的定位是 OCR 的前置工序，出图后交给 Folio-OCR 或 VineFolio，或直接把 `--to-pdf` 的结果喂 OCRmyPDF。
+- `text.jsonl` 只导出现有文字层，不做可信度判断，也不重建阅读顺序（按 PDF 里的内容流/位置排序给出行序，跨栏双栏仍可能交叠）。
+- CBR/RAR、HEIC/AVIF、WebP、JPEG2000、DjVu 需要外部解码器，本工具只给提示不给转换；批量转格式请在上游做一次。
 
 ## 自检
 
@@ -252,10 +310,16 @@ java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagede
 | EXIF APP1 解析 | 6 | 6 | — | — |
 | 双页拆分（白缝 / 阴影缝 / 单栏 / 插图） | — | 切/切/不切/不切，切线在 0.40~0.60 | — | — |
 | 拆分坐标映射 | — | 右半偏移换算偏差 0.00 px | — | — |
+| 目录自然序 | page1/page2/page10 | 顺序 page1,page2,page10，1 条警告 | — | — |
+| 多页 TIFF | 3 帧 | p1/p2/p3 | — | — |
+| CBZ | — | 包内 p10/p1/p2 排成 p1/p2/p3 | — | — |
+| 已有文字层 | 2 行 | 首行 x0=72.0，y=115~122 | — | — |
 | 清晰度判据 | — | 清晰 1263 / 失焦 1.1，阈值 20 | — | — |
 | PDF 打包 | — | 3 页，横版页 842×595 pt | — | — |
 
-`MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路；`MakeSamples` 生成边界样张（EXIF=6 的 JPEG、16 位灰度 PNG、加密 PDF、含白缝/阴影缝/竖版的三页摊开 PDF）；`PdfProbe` 读回 PDF 打印每页物理尺寸，用来核对回写结果。
+共 18 项断言，全 PASS 才打印 `SELF-CHECK PASS`。
+
+`MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路；`MakeSamples` 生成边界样张（EXIF=6 的 JPEG、16 位灰度 PNG、加密 PDF、含白缝/阴影缝/竖版的三页摊开 PDF）；`MakeInputs` 生成多格式样张（3 帧多页 TIFF、条目乱序的 CBZ、page1/page2/page10 目录 + 一个假 `.webp`）；`PdfProbe` 读回 PDF 打印每页物理尺寸，用来核对回写结果。
 
 ## 构建
 

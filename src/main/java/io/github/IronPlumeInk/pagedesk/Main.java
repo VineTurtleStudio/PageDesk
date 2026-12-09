@@ -1,16 +1,9 @@
 package io.github.IronPlumeInk.pagedesk;
 
-import org.apache.pdfbox.Loader;
-import org.apache.pdfbox.pdmodel.PDDocument;
-import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
-import org.apache.pdfbox.rendering.ImageType;
-import org.apache.pdfbox.rendering.PDFRenderer;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -30,13 +23,14 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.3.0",
+        version = "PageDesk 1.4.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
-        description = "扫描页扶正：PDF/图片 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
+        description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
 public class Main implements Callable<Integer> {
 
-    @Option(names = {"-i", "--input"}, description = "PDF 文件、图片文件，或图片目录")
+    @Option(names = {"-i", "--input"},
+            description = "PDF / 图片 / 多页 TIFF / CBZ / ZIP 漫画包，或包含它们的目录")
     Path input;
 
     @Option(names = {"-o", "--output"}, description = "输出目录（默认 ./out）")
@@ -121,16 +115,23 @@ public class Main implements Callable<Integer> {
     @Option(names = "--dump-original", description = "另存一份未处理的原始页图，便于对比")
     boolean dumpOriginal;
 
+    @Option(names = {"-r", "--recursive"}, description = "输入是目录时，连子目录一起扫")
+    boolean recursive;
+
+    @Option(names = "--no-text-layer",
+            description = "不导出 PDF 自带文字层（默认把原生 PDF 的文字与逐行外框写成 text.jsonl）")
+    boolean noTextLayer;
+
     @Option(names = "--quiet", description = "只输出错误")
     boolean quiet;
-
-    private static final List<String> IMAGE_EXT = List.of("png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif");
 
     private Pipeline.Options options;
     private boolean writeMetrics;
     private boolean wantTransform;
     private Path metricsFile;
     private Path transformFile;
+    private Path textFile;
+    private int textLines;
     private int pagesDone;
     private int pagesFailed;
     private int pagesSkipped;
@@ -227,6 +228,10 @@ public class Main implements Callable<Integer> {
         if (wantTransform) {
             Files.writeString(transformFile, "", StandardCharsets.UTF_8);
         }
+        textFile = output.resolve("text.jsonl");
+        if (!noTextLayer) {
+            Files.writeString(textFile, "", StandardCharsets.UTF_8);
+        }
         if (toPdf != null) {
             pdfTarget = "auto".equalsIgnoreCase(toPdf)
                     ? output.resolve(stem(input) + ".pdf")
@@ -239,64 +244,25 @@ public class Main implements Callable<Integer> {
         ExecutorService pool = workers > 1 ? Executors.newFixedThreadPool(workers) : null;
 
         try {
-            if (Files.isDirectory(input)) {
-                List<Path> files = sortedImages(input);
-                if (files.isEmpty()) {
-                    System.err.println("目录里没有可识别的图片: " + input);
-                    return 2;
-                }
-                List<Job> batch = new ArrayList<>();
-                int index = 1;
-                for (Path f : files) {
-                    Loaded bitmap = readBitmap(f);
-                    if (bitmap == null) {
-                        pagesFailed++;
-                        continue;
-                    }
-                    // 目录里的每张图当成一"页"，序号递增，transform.jsonl 才能按页查
-                    batch.add(new Job(bitmap.img(), stem(f), index++, -1, bitmap.exif(), 0f, 0f));
-                    if (batch.size() >= workers) drain(batch, pool);
-                }
-                drain(batch, pool);
-            } else if (extension(input).equalsIgnoreCase("pdf")) {
-                PDDocument doc;
-                try {
-                    doc = password == null
-                            ? Loader.loadPDF(input.toFile())
-                            : Loader.loadPDF(input.toFile(), password);
-                } catch (InvalidPasswordException e) {
-                    System.err.println(password == null
-                            ? "PDF 受密码保护，请用 --password 指定密码"
-                            : "PDF 密码错误，或文件已损坏");
-                    return 2;
-                }
-                try (PDDocument opened = doc) {
-                    PDFRenderer renderer = new PDFRenderer(opened);
-                    int total = opened.getNumberOfPages();
-                    int from = Math.max(1, firstPage);
-                    int to = lastPage <= 0 ? total : Math.min(total, lastPage);
-                    if (to > total) {
-                        System.err.printf("PDF 只有 %d 页，已截到末页%n", total);
-                    }
-                    List<Job> batch = new ArrayList<>();
-                    for (int p = from; p <= to; p++) {
-                        BufferedImage bi = renderer.renderImageWithDPI(p - 1, dpi, ImageType.GRAY);
-                        float[] rect = pageSizePt(opened, p);
-                        batch.add(new Job(GrayImage.from(bi), stem(input), p, dpi, 1, rect[0], rect[1]));
-                        if (batch.size() >= workers) drain(batch, pool);
-                    }
-                    drain(batch, pool);
-                }
-            } else {
-                Loaded bitmap = readBitmap(input);
-                if (bitmap == null) {
-                    System.err.println("无法读取图片: " + input);
-                    return 2;
-                }
-                List<Job> batch = new ArrayList<>();
-                batch.add(new Job(bitmap.img(), stem(input), 1, -1, bitmap.exif(), 0f, 0f));
-                drain(batch, pool);
+            Sources src = new Sources(new Sources.Opts(recursive, firstPage, lastPage,
+                    password, noExif, dpi, !noTextLayer));
+            List<Sources.Item> batch = new ArrayList<>();
+            int emitted = src.scan(input, item -> {
+                batch.add(item);
+                if (batch.size() >= workers) drain(batch, pool);
+            });
+            drain(batch, pool);
+            for (String w : src.warnings()) {
+                pagesFailed++;
+                failedPages.add(w);
             }
+            if (emitted == 0) {
+                System.err.println("没有产出任何页: " + input);
+                return 2;
+            }
+        } catch (IOException e) {
+            System.err.println("失败: " + e.getMessage());
+            return 2;
         } finally {
             if (pool != null) pool.shutdownNow();
         }
@@ -324,6 +290,10 @@ public class Main implements Callable<Integer> {
             System.out.printf("完成 %d 页（%d 张图），失败 %d 页，跳过 %d 页，用时 %.1f s，输出: %s%n",
                     pagesDone, imagesOut, pagesFailed, pagesSkipped, elapsed / 1000.0,
                     output.toAbsolutePath());
+            if (textLines > 0) {
+                System.out.printf("文字层 %d 行 -> %s%n", textLines,
+                        textFile.getFileName());
+            }
             if (!flaggedPages.isEmpty()) {
                 System.out.printf("%n需要复核的页（%d）：%n", flaggedPages.size());
                 for (String s : flaggedPages) System.out.println("  " + s);
@@ -336,24 +306,14 @@ public class Main implements Callable<Integer> {
         return pagesFailed == 0 ? 0 : 1;
     }
 
-    private List<Path> sortedImages(Path dir) throws IOException {
-        List<Path> files = new ArrayList<>();
-        try (var stream = Files.list(dir)) {
-            stream.filter(p -> IMAGE_EXT.contains(extension(p).toLowerCase(Locale.ROOT)))
-                    .sorted()
-                    .forEach(files::add);
-        }
-        return files;
-    }
-
     /** 一批页并行处理，再按页序记账，保证 metrics 与 transform 顺序与页序一致。 */
-    private void drain(List<Job> batch, ExecutorService pool) {
+    private void drain(List<Sources.Item> batch, ExecutorService pool) {
         if (batch.isEmpty()) return;
         if (pool == null) {
-            for (Job job : batch) emit(processPage(job));
+            for (Sources.Item job : batch) emit(processPage(job));
         } else {
             List<Future<PageResult>> futures = new ArrayList<>(batch.size());
-            for (Job job : batch) futures.add(pool.submit(() -> processPage(job)));
+            for (Sources.Item job : batch) futures.add(pool.submit(() -> processPage(job)));
             for (Future<PageResult> f : futures) {
                 try {
                     emit(f.get());
@@ -367,43 +327,6 @@ public class Main implements Callable<Integer> {
             }
         }
         batch.clear();
-    }
-
-    private record Loaded(GrayImage img, int exif) {
-    }
-
-    /** 读一张图片并应用 EXIF 方向；读不出返回 null。 */
-    private Loaded readBitmap(Path f) throws IOException {
-        BufferedImage bi = ImageIO.read(f.toFile());
-        if (bi == null) return null;
-        int exif = 1;
-        String ext = extension(f).toLowerCase(Locale.ROOT);
-        if (!noExif && (ext.equals("jpg") || ext.equals("jpeg")
-                || ext.equals("tif") || ext.equals("tiff"))) {
-            exif = ExifOrientation.read(f);
-        }
-        GrayImage g = GrayImage.from(bi);
-        if (exif > 1) g = ExifOrientation.apply(g, exif);
-        return new Loaded(g, exif);
-    }
-
-    private record Job(GrayImage raw, String baseName, int pageNo, int dpi, int exif,
-                       float pageW, float pageH) {
-    }
-
-    /** PDF 某页的物理尺寸（点），已按页面 /Rotate 交换长宽。 */
-    private static float[] pageSizePt(PDDocument doc, int pageNo) {
-        var page = doc.getPage(pageNo - 1);
-        var box = page.getMediaBox();
-        float w = box.getWidth();
-        float h = box.getHeight();
-        int rot = ((page.getRotation() % 360) + 360) % 360;
-        if (rot == 90 || rot == 270) {
-            float t = w;
-            w = h;
-            h = t;
-        }
-        return new float[]{w, h};
     }
 
     /**
@@ -422,10 +345,11 @@ public class Main implements Callable<Integer> {
                               int rawW, int rawH, int preW, int preH, int deskW, int deskH,
                               int fill, double angle, double confidence, boolean rotated,
                               double ink, double photo, String presetUsed, long ms,
-                              double blur, int splitAt, String note, List<Piece> pieces) {
+                              double blur, int splitAt, String note, List<Piece> pieces,
+                              List<PdfText.Line> lines) {
     }
 
-    private PageResult processPage(Job job) {
+    private PageResult processPage(Sources.Item job) {
         String name = String.format("%s_p%04d", job.baseName(), job.pageNo());
         String ext = format.equalsIgnoreCase("jpeg") ? "jpg" : format;
         long t0 = System.currentTimeMillis();
@@ -435,7 +359,7 @@ public class Main implements Callable<Integer> {
                     || Files.exists(output.resolve(name + "_1." + ext)))) {
                 return skipped(job, name, t0, "已存在");
             }
-            GrayImage raw = job.raw();
+            GrayImage raw = job.image();
             int rawW = raw.width;
             int rawH = raw.height;
             GrayImage pre = Math.abs(preRotate) > 0.01
@@ -447,7 +371,10 @@ public class Main implements Callable<Integer> {
                 OutputWriter.write(pre, output.resolve(name + "_raw.png"), "png", 1f);
             }
             Pipeline.Outcome o = Pipeline.process(pre, options);
-            if (skipBlank && o.stats().inkRatio() < 0.004 && o.stats().photoRatio() <= 0.03) {
+            // 原生文字层页：字是矢量的，倾斜与"空白"判断都不适用，别拿它们误伤
+            boolean nativeText = !job.lines().isEmpty();
+            if (!nativeText && skipBlank
+                    && o.stats().inkRatio() < 0.004 && o.stats().photoRatio() <= 0.03) {
                 return skipped(job, name, t0, "空白页");
             }
             GrayImage base = o.image();
@@ -455,6 +382,10 @@ public class Main implements Callable<Integer> {
             String note = o.note() == null ? "" : o.note();
             if (blur < QualityCheck.BLUR_THRESHOLD) {
                 note = (note + " 可能失焦(清晰度 " + String.format(Locale.ROOT, "%.0f", blur) + ")").trim();
+            }
+            if (nativeText) {
+                note = note.contains("含照片") || note.contains("可能失焦")
+                        ? "已有文字层，" + note : "已有文字层";
             }
 
             int baseCropX = o.cropped() && o.box() != null ? o.box().x() : -1;
@@ -489,12 +420,13 @@ public class Main implements Callable<Integer> {
                     o.deskWidth(), o.deskHeight(), o.fillLevel(),
                     o.angle(), o.confidence(), o.rotated(),
                     o.stats().inkRatio(), o.stats().photoRatio(), o.presetUsed(),
-                    System.currentTimeMillis() - t0, blur, splitAt, note, pieces);
+                    System.currentTimeMillis() - t0, blur, splitAt, note, pieces,
+                    job.lines());
         } catch (IOException | RuntimeException e) {
             return new PageResult(false, false, null, e.getMessage(), name, job.baseName(),
                     job.pageNo(), effDpi, job.exif(), 0, 0, 0, 0, 0, 0, 0,
                     0, 0, false, 0, 0, null, System.currentTimeMillis() - t0, 0, -1, null,
-                    List.of());
+                    List.of(), List.of());
         }
     }
 
@@ -547,10 +479,11 @@ public class Main implements Callable<Integer> {
                 cropX, cropY, cropW, cropH, contentX, contentY, contentW, contentH, pwPt, phPt);
     }
 
-    private PageResult skipped(Job job, String name, long t0, String reason) {
+    private PageResult skipped(Sources.Item job, String name, long t0, String reason) {
         return new PageResult(true, true, reason, null, name, job.baseName(), job.pageNo(),
                 job.dpi() > 0 ? job.dpi() : 300, job.exif(), 0, 0, 0, 0, 0, 0, 0,
-                0, 0, false, 0, 0, null, System.currentTimeMillis() - t0, 0, -1, null, List.of());
+                0, 0, false, 0, 0, null, System.currentTimeMillis() - t0, 0, -1, null, List.of(),
+                List.of());
     }
 
     private void emit(PageResult r) {
@@ -566,9 +499,13 @@ public class Main implements Callable<Integer> {
             return;
         }
         pagesDone++;
+        if (!noTextLayer && !r.lines().isEmpty()) {
+            writeTextLayer(r);
+        }
         // 只把"结果被降级"的页列出来复核：纠斜判不准、含照片所以没压平、可能失焦。
         // "角度可忽略""疑似双页"属正常判断，不进清单，否则整本书全被标一遍没有意义。
-        if (r.note() != null
+        // 原生文字层的页也不进清单：字是矢量的，本来就不需要纠斜。
+        if (r.lines().isEmpty() && r.note() != null
                 && (r.note().contains("置信度不足") || r.note().contains("含照片")
                 || r.note().contains("可能失焦"))) {
             flaggedPages.add(r.name() + " — " + r.note());
@@ -620,6 +557,43 @@ public class Main implements Callable<Integer> {
                         r.ink() * 100, r.presetUsed(), r.ms(), p.fileOut());
             }
         }
+    }
+
+    /**
+     * 原生文字层落盘：一行一条，坐标是 PDF 页面空间的点（左上原点，y 向下）。
+     * 与输出图无关——所以裁边、纠斜都不会让它错位，回写 PDF 时可以直接用。
+     */
+    private void writeTextLayer(PageResult r) {
+        StringBuilder sb = new StringBuilder();
+        int i = 1;
+        for (PdfText.Line ln : r.lines()) {
+            sb.append(String.format(Locale.ROOT,
+                    "{\"page\":\"%s\",\"page_no\":%d,\"line\":%d,"
+                            + "\"x0\":%.2f,\"y0\":%.2f,\"x1\":%.2f,\"y1\":%.2f,\"text\":\"%s\"}%n",
+                    r.name(), r.pageNo(), i++, ln.x0(), ln.y0(), ln.x1(), ln.y1(),
+                    jsonEscape(ln.text())));
+        }
+        append(textFile, sb.toString());
+        textLines += r.lines().size();
+    }
+
+    private static String jsonEscape(String s) {
+        StringBuilder out = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
+        }
+        return out.toString();
     }
 
     private static void append(Path file, String line) {
