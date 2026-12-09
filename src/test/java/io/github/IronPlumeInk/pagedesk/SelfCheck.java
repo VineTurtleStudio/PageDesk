@@ -38,7 +38,7 @@ public final class SelfCheck {
         GrayImage corrected = Rotator.rotate(skewed, est.angleDeg());
         SkewEstimator.Result residual = SkewEstimator.estimate(corrected, 5);
 
-        Pipeline.Options options = new Pipeline.Options(true, 10, true, true, true, 0.5, "auto");
+        Pipeline.Options options = new Pipeline.Options(true, 10, true, true, true, 0.5, "auto", false);
         Pipeline.Outcome outcome = Pipeline.process(skewed, options);
         ImageIO.write(outcome.image().toBufferedImage(), "png", dir.resolve("3_after.png").toFile());
 
@@ -71,6 +71,7 @@ public final class SelfCheck {
         ok &= checkSources();
         ok &= checkTextLayer();
         ok &= checkLayout();
+        ok &= checkPerspective();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -115,7 +116,7 @@ public final class SelfCheck {
             System.out.printf("%-12s : 倾斜页里找不到黑块 -> FAIL%n", crop ? "坐标往返(裁边)" : "坐标往返(原尺寸)");
             return false;
         }
-        Pipeline.Options o = new Pipeline.Options(true, 10, crop, false, false, 0, "auto");
+        Pipeline.Options o = new Pipeline.Options(true, 10, crop, false, false, 0, "auto", false);
         Pipeline.Outcome out = Pipeline.process(skewed, o);
         int[] blob = darkBlob(out.image(), 70, 100);
         if (blob == null) {
@@ -147,7 +148,7 @@ public final class SelfCheck {
     /** 版心应当框住内容，又不该等于整页（否则等于没检测）。 */
     private static boolean checkContentBox() {
         GrayImage page = syntheticPage(6, 34, false);
-        Pipeline.Options o = new Pipeline.Options(false, 10, false, false, false, 0, "auto");
+        Pipeline.Options o = new Pipeline.Options(false, 10, false, false, false, 0, "auto", false);
         Pipeline.Outcome out = Pipeline.process(page, o);
         BorderCropper.Box box = out.box();
         boolean pass = box != null
@@ -832,5 +833,65 @@ public final class SelfCheck {
         }
         return img;
     }
-}
+    /**
+     * 透视校正：造一张"深色桌面上斜拍的一页"（梯形纸面 + 纸面上的横排文字），
+     * 断言四角检测误差、拉正后的尺寸、以及拉正图四角是否都落在纸面上。
+     */
+    private static boolean checkPerspective() throws IOException {
+        int w = 620;
+        int h = 820;
+        GrayImage src = new GrayImage(w, h);
+        double[] qx = {72, 552, 584, 40};
+        double[] qy = {44, 70, 780, 790};
+        Random rnd = new Random(7);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                boolean paper = insideQuad(qx, qy, x, y);
+                int base = paper ? 232 : 58;
+                src.data[y * w + x] = (byte) GrayImage.clamp(base + rnd.nextInt(9) - 4);
+            }
+        }
+        for (int y = 120; y < h - 130; y += 34) {
+            for (int x = 100; x < w - 100; x++) {
+                if (insideQuad(qx, qy, x, y)) src.data[y * w + x] = (byte) 46;
+            }
+        }
+        ImageIO.write(src.toBufferedImage(), "png", Path.of("build/selfcheck/8_perspective.png").toFile());
 
+        QuadDetector.Quad q = QuadDetector.detect(src);
+        if (q == null) {
+            System.out.printf("%-12s : 没检出页面四边 -> FAIL%n", "透视校正");
+            return false;
+        }
+        double maxErr = 0;
+        for (int i = 0; i < 4; i++) {
+            maxErr = Math.max(maxErr, Math.hypot(q.xs()[i] - qx[i], q.ys()[i] - qy[i]));
+        }
+        GrayImage fixed = Perspective.warp(src, q);
+        boolean cornersOnPaper = fixed != null
+                && fixed.get(2, 2) > 150 && fixed.get(fixed.width - 3, 2) > 150
+                && fixed.get(2, fixed.height - 3) > 150
+                && fixed.get(fixed.width - 3, fixed.height - 3) > 150;
+        if (fixed != null) {
+            ImageIO.write(fixed.toBufferedImage(), "png", Path.of("build/selfcheck/8_perspective_fixed.png").toFile());
+        }
+        boolean pass = maxErr <= 6.0 && fixed != null && cornersOnPaper;
+        System.out.printf("%-12s : 角点误差 %.1fpx 覆盖率 %.0f%% 拉正 %s 四角均在纸上=%s -> %s%n",
+                "透视校正", maxErr, q.coverage(w, h) * 100,
+                fixed == null ? "-" : fixed.width + "x" + fixed.height,
+                cornersOnPaper, pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /** 点是否在凸/凹四边形内（射线交叉法）。 */
+    private static boolean insideQuad(double[] qx, double[] qy, double x, double y) {
+        boolean in = false;
+        for (int i = 0, j = 3; i < 4; j = i++) {
+            if ((qy[i] > y) != (qy[j] > y)
+                    && x < (qx[j] - qx[i]) * (y - qy[i]) / (qy[j] - qy[i]) + qx[i]) {
+                in = !in;
+            }
+        }
+        return in;
+    }
+}

@@ -10,14 +10,14 @@ package io.github.IronPlumeInk.pagedesk;
 public final class Pipeline {
 
     public record Options(boolean deskew, double maxAngle, boolean crop, boolean clean,
-                          boolean despeckle, double sharpen, String preset) {
+                          boolean despeckle, double sharpen, String preset, boolean perspective) {
     }
 
     public record Outcome(GrayImage image, double angle, double confidence, boolean rotated,
                           BorderCropper.Box box, boolean cropped, PageStats.Stats stats,
                           String presetUsed, boolean cleaned, String note,
                           int sourceWidth, int sourceHeight, int deskWidth, int deskHeight,
-                          int fillLevel) {
+                          int fillLevel, QuadDetector.Quad quad) {
     }
 
     public static final double MIN_ROTATE_ANGLE = 0.15;
@@ -34,8 +34,30 @@ public final class Pipeline {
         double angle = 0;
         double confidence = 0;
         boolean rotated = false;
-        int fillLevel = Rotator.borderLevel(input);
         StringBuilder note = new StringBuilder();
+
+        // 透视必须排在纠斜前面：梯形拉正之后，剩余倾斜才是一个干净的小角度
+        QuadDetector.Quad quad = null;
+        if (o.perspective()) {
+            QuadDetector.Quad q = QuadDetector.detect(img);
+            if (q == null) {
+                note.append("透视跳过(未检出页面四边) ");
+            } else if (q.nearFullFrame(img.width, img.height)) {
+                note.append("透视跳过(页面已铺满整幅) ");
+            } else {
+                GrayImage warped = Perspective.warp(img, q);
+                if (warped != null) {
+                    quad = q;
+                    img = warped;
+                    note.append(String.format("透视校正(覆盖率 %.0f%% 残差 %.1fpx) ",
+                            q.coverage(srcW, srcH) * 100, q.conf()));
+                } else {
+                    note.append("透视跳过(四边形退化) ");
+                }
+            }
+        }
+
+        int fillLevel = Rotator.borderLevel(img);
 
         if (o.deskew()) {
             SkewEstimator.Result r = SkewEstimator.estimate(img, o.maxAngle());
@@ -90,6 +112,6 @@ public final class Pipeline {
 
         // box 始终是"纠斜后画布"坐标系里的版心；裁边时它同时也是裁切框
         return new Outcome(img, angle, confidence, rotated, box, cropped, stats, preset, cleaned,
-                note.toString().trim(), srcW, srcH, deskW, deskH, fillLevel);
+                note.toString().trim(), srcW, srcH, deskW, deskH, fillLevel, quad);
     }
 }

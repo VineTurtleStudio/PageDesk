@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.7.0",
+        version = "PageDesk 1.8.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -54,6 +54,10 @@ public class Main implements Callable<Integer> {
 
     @Option(names = "--no-clean", description = "关闭底色压平")
     boolean noClean;
+
+    @Option(names = "--perspective", negatable = true,
+            description = "页面四边检测 + 透视校正（手机拍照页的梯形/斜拍；平板扫描页会自动跳过）")
+    boolean perspective;
 
     @Option(names = "--despeckle", description = "3x3 中值去斑点（会吃掉标点与细笔画，对 OCR 慎用）")
     boolean despeckle;
@@ -239,7 +243,7 @@ public class Main implements Callable<Integer> {
         wantTransform = transform != null ? transform : layoutMode;
         writeMetrics = metrics;
         options = new Pipeline.Options(!noDeskew, maxAngle, doCrop, !noClean, despeckle,
-                sharpenAmount, preset);
+                sharpenAmount, preset, perspective);
 
         metricsFile = output.resolve("metrics.csv");
         if (writeMetrics && !Files.exists(metricsFile)) {
@@ -377,7 +381,7 @@ public class Main implements Callable<Integer> {
                               int fill, double angle, double confidence, boolean rotated,
                               double ink, double photo, String presetUsed, long ms,
                               double blur, int splitAt, String note, List<Piece> pieces,
-                              List<PdfText.Line> lines) {
+                              List<PdfText.Line> lines, QuadDetector.Quad quad) {
     }
 
     private PageResult processPage(Sources.Item job) {
@@ -452,12 +456,12 @@ public class Main implements Callable<Integer> {
                     o.angle(), o.confidence(), o.rotated(),
                     o.stats().inkRatio(), o.stats().photoRatio(), o.presetUsed(),
                     System.currentTimeMillis() - t0, blur, splitAt, note, pieces,
-                    job.lines());
+                    job.lines(), o.quad());
         } catch (IOException | RuntimeException e) {
             return new PageResult(false, false, null, e.getMessage(), name, job.baseName(),
                     job.pageNo(), effDpi, job.exif(), 0, 0, 0, 0, 0, 0, 0,
                     0, 0, false, 0, 0, null, System.currentTimeMillis() - t0, 0, -1, null,
-                    List.of(), List.of());
+                    List.of(), List.of(), null);
         }
     }
 
@@ -522,7 +526,7 @@ public class Main implements Callable<Integer> {
         return new PageResult(true, true, reason, null, name, job.baseName(), job.pageNo(),
                 job.dpi() > 0 ? job.dpi() : 300, job.exif(), 0, 0, 0, 0, 0, 0, 0,
                 0, 0, false, 0, 0, null, System.currentTimeMillis() - t0, 0, -1, null, List.of(),
-                List.of());
+                List.of(), null);
     }
 
     private void emit(PageResult r) {
@@ -577,13 +581,14 @@ public class Main implements Callable<Integer> {
                                 + "\"angle_deg\":%.2f,\"rotated\":%s,\"desk_w\":%d,\"desk_h\":%d,"
                                 + "\"dst_w\":%d,\"dst_h\":%d,\"fill\":%d,\"dpi\":%d,\"blur\":%.1f,"
                                 + "\"crop_x\":%d,\"crop_y\":%d,\"crop_w\":%d,\"crop_h\":%d,"
-                                + "\"content_x\":%d,\"content_y\":%d,\"content_w\":%d,\"content_h\":%d}%n",
+                                + "\"content_x\":%d,\"content_y\":%d,\"content_w\":%d,\"content_h\":%d,"
+                                + "\"quad\":%s}%n",
                         r.pageNo(), p.sub(), r.baseName(), p.fileOut(),
                         r.rawW(), r.rawH(), r.exif(), preRotate, r.preW(), r.preH(),
                         r.rotated() ? r.angle() : 0.0, r.rotated(), r.deskW(), r.deskH(),
                         p.w(), p.h(),
                         r.fill(), r.dpi(), r.blur(), p.cropX(), p.cropY(), p.cropW(), p.cropH(),
-                        p.contentX(), p.contentY(), p.contentW(), p.contentH());
+                        p.contentX(), p.contentY(), p.contentW(), p.contentH(), quadJson(r.quad()));
                 append(transformFile, line);
             }
             if (wantLayout && p.layout() != null) {
@@ -608,6 +613,17 @@ public class Main implements Callable<Integer> {
                         r.ms(), p.fileOut());
             }
         }
+    }
+
+    private static String quadJson(QuadDetector.Quad q) {
+        if (q == null) return "null";
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < 4; i++) {
+            if (i > 0) sb.append(',');
+            sb.append('[').append(String.format(Locale.ROOT, "%.1f,%.1f", q.xs()[i], q.ys()[i]))
+                    .append(']');
+        }
+        return sb.append(']').toString();
     }
 
     private static int textLinesOf(LayoutAnalyzer.Result ly) {
