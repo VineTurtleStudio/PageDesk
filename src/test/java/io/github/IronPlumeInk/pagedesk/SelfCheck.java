@@ -851,9 +851,20 @@ public final class SelfCheck {
                 src.data[y * w + x] = (byte) GrayImage.clamp(base + rnd.nextInt(9) - 4);
             }
         }
-        for (int y = 120; y < h - 130; y += 34) {
-            for (int x = 100; x < w - 100; x++) {
-                if (insideQuad(qx, qy, x, y)) src.data[y * w + x] = (byte) 46;
+        // 文字行画在"纸面坐标"里（四角的双线性参数化），这样它们在照片里是随纸倾斜的，
+        // 拉正之后才会真正变回水平线——否则样张看着像校正失败。
+        for (double v = 0.16; v < 0.86; v += 0.052) {
+            for (double u = 0.07; u <= 0.93; u += 0.0015) {
+                double x = (1 - u) * (1 - v) * qx[0] + u * (1 - v) * qx[1]
+                        + u * v * qx[2] + (1 - u) * v * qx[3];
+                double y = (1 - u) * (1 - v) * qy[0] + u * (1 - v) * qy[1]
+                        + u * v * qy[2] + (1 - u) * v * qy[3];
+                int ix = (int) Math.round(x);
+                int iy = (int) Math.round(y);
+                if (ix >= 1 && iy >= 1 && ix < w - 1 && iy < h - 1) {
+                    src.data[iy * w + ix] = (byte) 46;
+                    src.data[(iy + 1) * w + ix] = (byte) 46;
+                }
             }
         }
         ImageIO.write(src.toBufferedImage(), "png", Path.of("build/selfcheck/8_perspective.png").toFile());
