@@ -8,13 +8,16 @@
     <artifactId>pagedesk</artifactId>
     <version>1.0.0</version>
     <name>PageDesk</name>
-    <description>扫描件页面扶正与清理：PDF/图片 -> OCR 友好的灰度页图</description>
+    <description>扫描件页面扶正与清理：PDF/图片/漫画包 -> OCR 友好的灰度页图</description>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <pdfbox.version>3.0.4</pdfbox.version>
         <picocli.version>4.7.6</picocli.version>
+        <twelvemonkeys.version>3.12.0</twelvemonkeys.version>
+        <compress.version>1.27.1</compress.version>
+        <junrar.version>7.5.5</junrar.version>
     </properties>
 
     <dependencies>
@@ -27,6 +30,43 @@
             <groupId>info.picocli</groupId>
             <artifactId>picocli</artifactId>
             <version>${picocli.version}</version>
+        </dependency>
+
+        <!-- 图像解码补充：CMYK/12bit JPEG、WebP、TIFF 变体。JDK 自带解码器遇到 CMYK 直接报错 -->
+        <dependency>
+            <groupId>com.twelvemonkeys.imageio</groupId>
+            <artifactId>imageio-jpeg</artifactId>
+            <version>${twelvemonkeys.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.twelvemonkeys.imageio</groupId>
+            <artifactId>imageio-tiff</artifactId>
+            <version>${twelvemonkeys.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.twelvemonkeys.imageio</groupId>
+            <artifactId>imageio-webp</artifactId>
+            <version>${twelvemonkeys.version}</version>
+        </dependency>
+
+        <!-- 7z / CB7 -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>${compress.version}</version>
+        </dependency>
+        <!-- commons-compress 的 7z 编码器静态初始化里要 XZ，缺了直接 NoClassDefFoundError -->
+        <dependency>
+            <groupId>org.tukaani</groupId>
+            <artifactId>xz</artifactId>
+            <version>1.10</version>
+        </dependency>
+
+        <!-- CBR（RAR 包） -->
+        <dependency>
+            <groupId>com.github.junrar</groupId>
+            <artifactId>junrar</artifactId>
+            <version>${junrar.version}</version>
         </dependency>
     </dependencies>
 
@@ -54,6 +94,8 @@
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>io.github.IronPlumeInk.pagedesk.Main</mainClass>
                                 </transformer>
+                                <!-- 关键：ImageIO 解码器靠 META-INF/services 注册，不合并就会在 fat jar 里消失 -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
                             <filters>
                                 <filter>

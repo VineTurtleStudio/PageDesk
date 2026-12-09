@@ -54,6 +54,10 @@ java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
 # 漫画/CBZ：包内图片按自然序展开成页（p2 排在 p10 前面）
 java -jar pagedesk.jar -i vol01.cbz -o out
 
+# CBR（RAR 包）与 CB7（7z 包）一样能直接吃
+java -jar pagedesk.jar -i vol02.cbr -o out
+java -jar pagedesk.jar -i vol03.cb7 -o out
+
 # 多页 TIFF（扫描仪常给这种）：一个文件里几帧就是几页
 java -jar pagedesk.jar -i scan_multi.tif -o out
 
@@ -110,7 +114,11 @@ java -jar pagedesk.jar -i D:\scans\book1 -o out -r
 | 单图 | 按帧数展开（多帧 GIF 也一样） | 单帧：`<原名>_p0001.png` |
 | 多页 TIFF | 一个文件 N 帧 = N 页，**逐帧流出**，不把整本攒进内存 | 帧号 1..N |
 | CBZ / ZIP | 包内图片按文件名**自然序**展开，跳过非图片条目 | 顺序号 1..N，原名取包名 |
+| CBR / RAR | junrar 解包（RAR4/RAR5 均可读，多卷与加密不支持） | 同上 |
+| CB7 / 7z | commons-compress 顺序读条目（7z 自身按名字存放，顺序即自然序） | 同上 |
 | 目录 | 目录内文件按**自然序**排列，可含图片与 PDF，`-r` 递归 | 单帧图片用目录内序号 |
+
+解码器不再只有 JDK 自带的那几个：`imageio-jpeg`/`imageio-tiff`/`imageio-webp`（TwelveMonkeys）补上了 **CMYK JPEG、12 位 JPEG、WebP**，所以"印刷品扫描件"这类以前直接报 `Unsupported Image Type` 的图现在能读。找解码器时是**依次试所有注册的 reader**，不是拿第一个就用——CMYK 图恰好是 JDK 的 reader 先被选中、然后抛异常，不逐个重试就永远读不到。
 
 两条排序规则都是**自然序**而非字典序：`page2` 必须排在 `page10` 前面，否则扫描件（page1..page300）的页序会整体错乱，OCR 拼出来的书就是乱的。
 
@@ -250,6 +258,9 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 | 16 位灰度 TIFF/PNG | 取高字节，不走 `getRGB`——否则线性灰被转成 sRGB，中间调会被抬亮 |
 | 彩色扫描 | 按亮度权重转灰。彩色图表会丢颜色，OCR 场景可接受 |
 | CBZ/ZIP | 直接当页流处理，不用先解压到磁盘 |
+| CBR/RAR、CB7/7z | 同样直接读包；加密包给明确提示 |
+| CMYK / 12 位 JPEG | 走 TwelveMonkeys 解码器（JDK 自带的会抛 `Unsupported Image Type`） |
+| WebP | TwelveMonkeys 解码器，单帧 |
 | 损坏/不支持的文件 | 该页记失败、其余页继续；结尾列出失败页 |
 | 空白页 | 默认照常输出；`--skip-blank` 直接跳过，省 OCR 时间 |
 | 长文档中断 | 重跑加 `--skip-existing`，已产出的页不再重复计算 |
@@ -258,10 +269,9 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 
 | 格式 | 提示 |
 | --- | --- |
-| HEIC / AVIF | JVM 无法解码，请先转 JPG/PNG（iPhone 原图常见） |
-| WebP / JPEG2000 | 缺解码器，转 PNG/TIFF |
+| HEIC / AVIF | 需要 libheif 系解码器，请先用工具转 JPG/PNG（iPhone 原图常见） |
+| JPEG2000（jp2/jpx） | 未内置解码器，转 TIFF/PNG |
 | DjVu | 用 ddjvu 或在线工具导出 PDF/TIFF |
-| CBR / RAR | Java 无内置 RAR 解压，请解压成目录或改存 CBZ |
 | EPUB | 文字型容器，不是扫描页；图册版解包后按图片目录处理 |
 | docx/pptx/xlsx | 先导出成 PDF 再处理 |
 
@@ -285,7 +295,9 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 - 旋转是刚性变换，插值会让字迹轻微软化；角度 <0.15° 不做旋转正是为了避开这一点。
 - 不内置 OCR。它的定位是 OCR 的前置工序，出图后交给 Folio-OCR 或 VineFolio，或直接把 `--to-pdf` 的结果喂 OCRmyPDF。
 - `text.jsonl` 只导出现有文字层，不做可信度判断，也不重建阅读顺序（按 PDF 里的内容流/位置排序给出行序，跨栏双栏仍可能交叠）。
-- CBR/RAR、HEIC/AVIF、WebP、JPEG2000、DjVu 需要外部解码器，本工具只给提示不给转换；批量转格式请在上游做一次。
+- CBR/RAR、CB7/7z 已能直接读；但 RAR 加密包、多卷 RAR、7z 加密包会被拒绝并提示先解压。
+- HEIC/AVIF、JPEG2000、DjVu 仍需要外部解码器，本工具只给提示不给转换；批量转格式请在上游做一次。
+- CMYK/12 位 JPEG 的解码链路已接上 TwelveMonkeys，但本机没有 CMYK 样张，**未做像素级验收**；第一次遇到这类文件建议抽查一张。
 
 ## 自检
 
@@ -313,17 +325,28 @@ java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagede
 | 目录自然序 | page1/page2/page10 | 顺序 page1,page2,page10，1 条警告 | — | — |
 | 多页 TIFF | 3 帧 | p1/p2/p3 | — | — |
 | CBZ | — | 包内 p10/p1/p2 排成 p1/p2/p3 | — | — |
+| CB7/7z | — | 2 页 p1/p2 | — | — |
 | 已有文字层 | 2 行 | 首行 x0=72.0，y=115~122 | — | — |
 | 清晰度判据 | — | 清晰 1263 / 失焦 1.1，阈值 20 | — | — |
 | PDF 打包 | — | 3 页，横版页 842×595 pt | — | — |
 
-共 18 项断言，全 PASS 才打印 `SELF-CHECK PASS`。
+共 19 项断言，全 PASS 才打印 `SELF-CHECK PASS`。
 
 `MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路；`MakeSamples` 生成边界样张（EXIF=6 的 JPEG、16 位灰度 PNG、加密 PDF、含白缝/阴影缝/竖版的三页摊开 PDF）；`MakeInputs` 生成多格式样张（3 帧多页 TIFF、条目乱序的 CBZ、page1/page2/page10 目录 + 一个假 `.webp`）；`PdfProbe` 读回 PDF 打印每页物理尺寸，用来核对回写结果。
 
 ## 构建
 
-需要 JDK 21+ 和 Maven。依赖只有 PDFBox 3.0.4 和 picocli，shade 打成 fat jar。
+需要 JDK 21+ 和 Maven。依赖：
+
+| 依赖 | 用途 |
+| --- | --- |
+| PDFBox 3.0.4 | PDF 读取与渲染、文字层、回写 PDF |
+| picocli 4.7.6 | 命令行 |
+| TwelveMonkeys ImageIO 3.12（jpeg / tiff / webp） | CMYK/12bit JPEG、TIFF 变体、WebP 解码 |
+| commons-compress 1.27 + xz 1.10 | 7z / CB7 |
+| junrar 7.5.5 | CBR / RAR |
+
+shade 打成 fat jar（约 7.5MB）。**必须带 `ServicesResourceTransformer`**：ImageIO 解码器靠 `META-INF/services` 注册，不合并服务描述符，打出来的 jar 里解码器会全部消失，CMYK/WebP 又回到读不了。
 
 ```bash
 mvn -B package

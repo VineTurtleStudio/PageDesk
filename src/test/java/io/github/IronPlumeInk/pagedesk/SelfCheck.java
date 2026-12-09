@@ -6,6 +6,7 @@ import java.awt.Font;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -359,13 +360,14 @@ public final class SelfCheck {
         Files.createDirectories(root);
         GrayImage page = syntheticPage(0, 12, false);
 
-        // 1) 目录：page1/page2/page10 的自然序 + 一个不支持的 .webp
+        // 1) 目录：page1/page2/page10 的自然序 + 一个不支持的 .heic
         Path dir = root.resolve("dir");
+        wipe(dir);
         Files.createDirectories(dir);
         OutputWriter.write(page, dir.resolve("page10.png"), "png", 1f);
         OutputWriter.write(page, dir.resolve("page2.png"), "png", 1f);
         OutputWriter.write(page, dir.resolve("page1.png"), "png", 1f);
-        Files.writeString(dir.resolve("photo.webp"), "x");
+        Files.writeString(dir.resolve("photo.heic"), "x");
         List<String> dirOrder = new ArrayList<>();
         Sources dirSrc = new Sources(new Sources.Opts(false, 1, 0, null, true, 150, true));
         dirSrc.scan(dir, it -> dirOrder.add("p" + it.pageNo() + ":" + it.baseName()));
@@ -414,7 +416,39 @@ public final class SelfCheck {
                 && cbzNames.get(2).equals("3:book");
         System.out.printf("%-12s : %s -> %s%n", "CBZ", cbzNames, cbzPass ? "PASS" : "FAIL");
 
-        return dirPass && tifPass && cbzPass;
+        // 4) CB7/7z：顺序读包，两页
+        Path cb7 = root.resolve("book.cb7");
+        try (var sevenZ = new org.apache.commons.compress.archivers.sevenz.SevenZOutputFile(
+                cb7.toFile())) {
+            for (String n : new String[]{"p01.png", "p02.png"}) {
+                var entry = new org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry();
+                entry.setName(n);
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                javax.imageio.ImageIO.write(page.toBufferedImage(), "png", baos);
+                byte[] bytes = baos.toByteArray();
+                entry.setSize(bytes.length);
+                sevenZ.putArchiveEntry(entry);
+                sevenZ.write(bytes);
+                sevenZ.closeArchiveEntry();
+            }
+        }
+        List<String> cb7Names = new ArrayList<>();
+        new Sources(new Sources.Opts(false, 1, 0, null, true, 150, true))
+                .scan(cb7, it -> cb7Names.add("p" + it.pageNo()));
+        boolean cb7Pass = cb7Names.equals(List.of("p1", "p2"));
+        System.out.printf("%-12s : %s -> %s%n", "CB7/7z", cb7Names, cb7Pass ? "PASS" : "FAIL");
+
+        return dirPass && tifPass && cbzPass && cb7Pass;
+    }
+
+    /** 清掉上一次跑留下的样张，避免旧文件混进这一轮的目录。 */
+    private static void wipe(Path dir) throws IOException {
+        if (!Files.exists(dir)) return;
+        try (var walk = Files.walk(dir)) {
+            for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
     }
 
     /** 原生文字层：文字与逐行外框要能按行取到，坐标落回页面点空间。 */

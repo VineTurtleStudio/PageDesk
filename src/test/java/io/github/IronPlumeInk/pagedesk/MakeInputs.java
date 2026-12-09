@@ -25,7 +25,15 @@ public final class MakeInputs {
     public static void main(String[] args) throws IOException {
         Path root = Path.of("build", "inputs");
         Files.createDirectories(root);
-        Files.createDirectories(root.resolve("dir"));
+        Path dirRoot = root.resolve("dir");
+        if (Files.exists(dirRoot)) {
+            try (var walk = Files.walk(dirRoot)) {
+                for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+        Files.createDirectories(dirRoot);
 
         writeTiff(root.resolve("multi.tif"), new double[]{1.6, -0.9, 0.0});
         // 同一帧存一份 PNG，方便肉眼对比"进 TIFF 的原始页 vs 处理后的输出"
@@ -35,17 +43,19 @@ public final class MakeInputs {
         Files.createDirectories(cbzDir);
         // 条目按 p1 / p10 / p2 的乱序写入，靠自然序纠正
         writeCbz(root.resolve("book.cbz"), new String[]{"p10.png", "p1.png", "p2.png"});
+        // 7z 同理，但 7z 只能顺序读，验证顺序路径
+        write7z(root.resolve("book.cb7"), new String[]{"p01.png", "p02.png"});
 
-        Path dirRoot = root.resolve("dir");
         writePng(dirRoot.resolve("page10.png"), 0.4);
         writePng(dirRoot.resolve("page2.png"), -1.2);
         writePng(dirRoot.resolve("page1.png"), 1.0);
 
-        Files.writeString(dirRoot.resolve("photo.webp"), "not really a webp");
+        Files.writeString(dirRoot.resolve("photo.heic"), "not really a heic");
         System.out.println("sample inputs written to " + root.toAbsolutePath());
         System.out.println("  multi.tif  3 frames");
         System.out.println("  book.cbz   p1/p2/p10");
-        System.out.println("  dir/       page1/page2/page10 + photo.webp(不支持)");
+        System.out.println("  book.cb7   2 pages (7z)");
+        System.out.println("  dir/       page1/page2/page10 + photo.heic(不支持)");
     }
 
     /** 一张 A4@200dpi 的文字页，整体旋转 angle 度。 */
@@ -109,6 +119,25 @@ public final class MakeInputs {
                 zos.putNextEntry(new ZipEntry(n));
                 ImageIO.write(textPage(0.8), "png", zos);
                 zos.closeEntry();
+            }
+        }
+    }
+
+    /** CB7：7z 包，顺序写条目。 */
+    static void write7z(Path file, String[] names) throws IOException {
+        try (org.apache.commons.compress.archivers.sevenz.SevenZOutputFile sevenZ =
+                     new org.apache.commons.compress.archivers.sevenz.SevenZOutputFile(
+                             file.toFile())) {
+            for (String n : names) {
+                var entry = new org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry();
+                entry.setName(n);
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                ImageIO.write(textPage(0.6), "png", baos);
+                byte[] bytes = baos.toByteArray();
+                entry.setSize(bytes.length);
+                sevenZ.putArchiveEntry(entry);
+                sevenZ.write(bytes);
+                sevenZ.closeArchiveEntry();
             }
         }
     }
