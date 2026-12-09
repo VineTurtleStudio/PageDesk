@@ -1,22 +1,41 @@
 # PageDesk
 
-扫描件/PDF 逐页转图 + 自动扶正 + 可干净底色的命令行工具，目标是给 OCR 前端准备「正、清、不过火」的页面图。
+扫描件/PDF 逐页转图 + 自动扶正，目标是给 OCR 准备一张**版面可还原、字不吃掉**的灰度页图。
 
 这是旧项目 `Java-PDF-Scanner-Enhancer` 的重做版。旧版依赖 JDK 24 + 硬编码路径的 OpenCV dll，本机跑不起来，且纠斜算法把角度量化成 0/±90/180，实际完全没有纠斜效果。新版只用纯 Java 实现算子，单 jar 可跑。
 
-## 为什么这么做（调研依据）
+## 两档：layout 与 scan
 
-- **纠斜用投影法，不用 Hough。** Leptonica 官方文档只推荐一种方法：Postl 的 *variance of differential line sums*（行投影差分平方和最大化），OCRmyPDF 的 `--deskew` 用的就是它。历史文档测试集上标准 Hough 平均误差约 5.2°，投影法约 0.3°。
-- **不预先二值化。** Tesseract 内部会用 Otsu/Sauvola 自行二值化，外部强行二值化在光照不均时反而更差；OCR 最佳输入是 300 DPI 以上的灰度。
-- **不逐块"保护照片"再压平。** 试过，按亮度阈值分块会把灰纸文字块误标成照片，输出一片灰色阶梯方块。现在的策略是页级判断：整页像照片就整页跳过压平，宁可留灰度也不毁内容。
-- **不用 OpenCV / javacv。** 旧项目的 `System.load` 硬编码 dll 路径就是崩在这里，而且 javacv 全家桶约 1GB 依赖只为几个算子。灰度管线手写即可，jar 4.2 MB。
+默认 `--profile layout`，服务 OCR；`--profile scan` 是老式"出干净图"的做法。
+
+| | layout（默认） | scan |
+| --- | --- | --- |
+| 自动裁白边 | **关**（保留页眉页脚/页码/页边距） | 开 |
+| USM 锐化 | **关** | 0.5 |
+| 旋转填充色 | 页边纸色 | 页边纸色 |
+| transform.jsonl | 写 | 不写 |
+
+为什么 layout 要这么定：
+
+- **裁边会丢版面。** 页眉、页脚、页码、脚注、页边批注都在白边之外，裁掉之后 OCR 拿到的页已经不是原页；而且裁边会把坐标整体平移，任何"还原到原页位置"的后处理都失准。
+- **锐化对 OCR 往往是负收益。** USM 在笔画两侧生成亮暗晕，细笔画（中文的撇捺、小数点、引号）会和相邻笔画粘连，Tesseract 的行分割和二值化都会因此变差。要提识别率宁可开 `--sharpen 0.3`，不要更高。
+- **中值去斑默认关。** 3×3 中值会直接抹掉标点、小数点、以及 CJK 的独立点画。
+- **不用纯白填充旋转边。** 灰度纸面上出现一圈高亮白框，对版面分析是干扰；用页边一圈的中位亮度填充，边界自然。
 
 ## 用法
 
 ```bash
-java -jar pagedesk.jar -i input.pdf -o out
-java -jar pagedesk.jar -i scans/ -o out --dpi 300 -f png
-java -jar pagedesk.jar -i page.jpg -o out --sharpen 0.8 --despeckle
+# 给 OCR 用（默认档）
+java -jar pagedesk.jar -i book.pdf -o out --dpi 300
+
+# 要干净的成品图给人工看
+java -jar pagedesk.jar -i book.pdf -o out --profile scan -f jpg -q 0.92
+
+# 小字/密集表格，提分辨率
+java -jar pagedesk.jar -i book.pdf -o out --dpi 400
+
+# 明确要裁边（接受版面损失）
+java -jar pagedesk.jar -i book.pdf -o out --crop
 ```
 
 输入可以是 PDF、单张图片，或一个目录（图片逐个处理，PDF 展开成页）。输出命名 `<原名>_p0001.png`，逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
@@ -27,13 +46,15 @@ java -jar pagedesk.jar -i page.jpg -o out --sharpen 0.8 --despeckle
 | --- | --- | --- |
 | `-i, --input` | 必填 | PDF / 图片 / 目录 |
 | `-o, --output` | `out` | 输出目录 |
-| `--dpi` | 300 | PDF 渲染分辨率。OCR 首选 300，再高只是变慢 |
+| `--profile` | `layout` | `layout` 保版面供 OCR；`scan` 出干净图 |
+| `--dpi` | 300 | PDF 渲染分辨率。OCR 首选 300，小字用 400 |
 | `--max-angle` | 10 | 纠斜搜索范围（度） |
 | `--no-deskew` | — | 关闭纠斜 |
-| `--no-crop` | — | 关闭自动裁白边 |
-| `--no-clean` | — | 关闭压平（保留原始灰度底） |
-| `--despeckle` | 关 | 3×3 中值去孤立噪点，只对非照片页生效 |
-| `--sharpen` | 0.5 | USM 强度，0 关闭 |
+| `--crop` / `--no-crop` | 随 profile | 自动裁白边，layout 档默认 `--no-crop` |
+| `--no-clean` | — | 关闭底色压平（保留原始灰度底） |
+| `--despeckle` | 关 | 3×3 中值去斑点，会吃标点，慎用 |
+| `--sharpen` | 随 profile | USM 强度，layout 档 0，scan 档 0.5 |
+| `--transform` / `--no-transform` | 随 profile | 写 `transform.jsonl` |
 | `--preset` | auto | auto / text / photo |
 | `-f, --format` | png | png / jpg |
 | `-q, --quality` | 0.9 | JPEG 质量 |
@@ -44,9 +65,28 @@ java -jar pagedesk.jar -i page.jpg -o out --sharpen 0.8 --despeckle
 
 ### 处理顺序
 
-纠斜 → 统计 → 预设 → 裁边 → 压平 → （可选）中值 → USM。
+纠斜 → 统计 → 裁边（默认不做）→ 压平 → （可选）中值 → （可选）USM。
 
-和 OCRmyPDF 的顺序一致（先转正再清底），因为倾斜状态下算出来的行列投影边界是不准的。
+和 OCRmyPDF 的顺序一致（先转正再清底），因为倾斜状态下算出来的行列边界是不准的。
+
+## 把 OCR 框映射回原页
+
+layout 档每页写一行 `transform.jsonl`：
+
+```json
+{"page":1,"file":"book","out":"book_p0001.png","src_w":2480,"src_h":3508,
+ "dst_w":2936,"dst_h":3830,"angle_deg":-3.75,"rotated":true,
+ "pre_rotate":0.00,"fill":212,"dpi":300,
+ "crop_x":-1,"crop_y":-1,"crop_w":-1,"crop_h":-1}
+```
+
+整个管线**只有刚性变换**（旋转 + 平移），没有缩放。输出图上任意点 `(x, y)` 换回原页：
+
+\[
+p_{src} = R(-a)\,(p_{out} - c_{out}) + c_{src} + (crop_x, crop_y)
+\]
+
+其中 `R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]`（屏幕坐标顺时针为正，a 取 `angle_deg`），`c_out` 与 `c_src` 分别是输出图与源图的中心。`--rotate` 预旋转为 90° 的整数倍时，再按该角度回转一次即可。
 
 ## 纠斜判据
 
@@ -56,18 +96,19 @@ java -jar pagedesk.jar -i page.jpg -o out --sharpen 0.8 --despeckle
 - `peakPerInk = 峰值/墨迹点数 ≥ 1.1`（峰是不是真由文字撑起来的，不是纹理噪声）
 - 峰不落在搜索范围边缘
 
-另有 `MIN_ROTATE_ANGLE=0.15°`，小于这个角度不值得重采样。整页插图的实测 `peakPerInk` 只有 0.69，会被判不可靠直接放弃——这比"硬转 3°"安全。
+另有 `MIN_ROTATE_ANGLE=0.15°`，小于这个角度不值得重采样——**不重采样就不模糊**，这对版面还原是净收益。整页插图的实测 `peakPerInk` 只有 0.69，会被判不可靠直接放弃。
 
-实现要点：4 倍降采样 → Otsu 二值化 → 去页边 → 对候选角度做**垂直小数权重剪切**（不是整页旋转）→ 行投影差分平方和取最大 → 粗扫后细化到 1/20 度。
+实现要点：4 倍降采样 → Otsu 二值化（仅估计用）→ 去页边 → 对候选角度做**垂直小数权重剪切**（不是整页旋转）→ 行投影差分平方和取最大 → 粗扫后细化到 1/20 度。
 
 **剪切必须用小数权重插值。** 最初用最近邻取整，会在 0° 制造假峰，纹理页的峰/均比反超文字页（实测 4.58 vs 3.62），整条判据失效。
 
 ## 已知限制
 
 - 整页插图不纠斜（判据主动放弃，属设计选择）。
-- 含照片的页不压平（`photoRatio > 3%` 即跳过），书页底色会保留原始灰度。想强行统一底色用 `--preset text` 并接受照片被洗的风险。
-- 只处理灰度。彩色插图会被转成灰度，需要保色的场景不要用这个工具。
+- 含照片的页不压平（`photoRatio > 3%` 即跳过），书页底色保留原始灰度。强行统一底色用 `--preset text`，代价是照片被洗掉。
+- 只处理灰度，彩色插图会转灰。要保色不要用这个工具。
 - 不做去装订线、不做镜头畸变校正、不做书页弯曲展平。
+- 旋转是刚性变换，插值会让字迹轻微软化；角度 <0.15° 不做旋转正是为了避开这一点。
 - 不内置 OCR。它的定位是 OCR 的前置工序，出图后交给 Folio-OCR 或 VineFolio。
 
 ## 自检

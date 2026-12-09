@@ -2,7 +2,11 @@ package io.github.IronPlumeInk.pagedesk;
 
 /**
  * 双线性旋转，角度以屏幕坐标顺时针为正（y 轴向下）。
- * 画布按旋转后的包围盒放大，四周填白，避免原实现"同尺寸旋转裁掉四角"。
+ * 画布按旋转后的包围盒放大，四周用页边纸色填充（而不是纯白），
+ * 避免在灰度纸面上出现一圈高亮边框——那对版面分析是干扰。
+ *
+ * 为支持"OCR 坐标映射回原页"，这里只做刚性变换（旋转 + 平移），
+ * 不做缩放：输出像素与输入像素一一对应，坐标换算见 README。
  */
 public final class Rotator {
 
@@ -10,6 +14,10 @@ public final class Rotator {
     }
 
     public static GrayImage rotate(GrayImage src, double angleDeg) {
+        return rotate(src, angleDeg, 255);
+    }
+
+    public static GrayImage rotate(GrayImage src, double angleDeg, int fill) {
         if (Math.abs(angleDeg) < 0.01) return src;
 
         double a = Math.toRadians(angleDeg);
@@ -34,16 +42,42 @@ public final class Rotator {
             double rowBaseY = -sin * (0.5 - ocx) + cos * dy + cy;
             int rowOff = yd * outW;
             for (int xd = 0; xd < outW; xd++) {
-                out.data[rowOff + xd] = (byte) sampleBilinear(src, rowBaseX + cos * xd, rowBaseY - sin * xd);
+                out.data[rowOff + xd] = (byte) sampleBilinear(src,
+                        rowBaseX + cos * xd, rowBaseY - sin * xd, fill);
             }
         }
         return out;
     }
 
-    /** 越界一律取白，避免旋转后出现黑边。 */
-    private static int sampleBilinear(GrayImage img, double x, double y) {
+    /** 页边一圈的典型亮度，用作旋转填充色与"纸面"参考。 */
+    public static int borderLevel(GrayImage img) {
+        int band = Math.max(2, Math.min(img.width, img.height) / 60);
+        int[] hist = new int[256];
+        int count = 0;
+        for (int y = 0; y < img.height; y += 2) {
+            int row = y * img.width;
+            boolean edgeRow = y < band || y >= img.height - band;
+            for (int x = 0; x < img.width; x += 2) {
+                if (edgeRow || x < band || x >= img.width - band) {
+                    hist[img.data[row + x] & 0xFF]++;
+                    count++;
+                }
+            }
+        }
+        if (count == 0) return 255;
+        long target = count / 2;
+        long acc = 0;
+        for (int v = 0; v < 256; v++) {
+            acc += hist[v];
+            if (acc >= target) return v;
+        }
+        return 255;
+    }
+
+    /** 越界填 fill，避免旋转后出现黑边/白框。 */
+    private static int sampleBilinear(GrayImage img, double x, double y, int fill) {
         if (x < 0 || y < 0 || x >= img.width - 1 || y >= img.height - 1) {
-            if (x <= -1 || y <= -1 || x >= img.width || y >= img.height) return 255;
+            if (x <= -1 || y <= -1 || x >= img.width || y >= img.height) return fill;
             // 落在最后一个像素内部：夹紧取整点，避免 +1 越界
             int xi = (int) Math.max(0, Math.min(x, img.width - 1));
             int yi = (int) Math.max(0, Math.min(y, img.height - 1));

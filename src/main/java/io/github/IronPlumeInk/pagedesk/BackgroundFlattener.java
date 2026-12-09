@@ -49,10 +49,16 @@ public final class BackgroundFlattener {
             int v = img.data[i] & 0xFF;
             int b = background.data[i] & 0xFF;
             int den = Math.max(b, 96);
-            img.data[i] = (byte) GrayImage.clamp((255 * v + den / 2) / den);
+            // 增益上限 1.6：极暗页强行拉到纯白会把淡墨笔画一起抬没，
+            // 那样 OCR 反而漏字，宁可留一点灰底。
+            int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
+            img.data[i] = (byte) GrayImage.clamp((v * gain + 128) >> 8);
         }
         return true;
     }
+
+    /** 增益上限的定点表示：1.6 倍。 */
+    private static final int MAX_GAIN_Q = 410;
 
     /** 可分离的局部最大值：先横后纵，复杂度 O(r*W*H)。 */
     private static int[] maxFilter(GrayImage img, int radius) {

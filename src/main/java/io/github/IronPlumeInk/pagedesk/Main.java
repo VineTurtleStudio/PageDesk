@@ -43,20 +43,28 @@ public class Main implements Callable<Integer> {
     @Option(names = "--max-angle", description = "纠斜搜索范围 ±度（默认 ${DEFAULT-VALUE}）")
     double maxAngle = 10.0;
 
+    @Option(names = "--profile", description = "layout=保版面供 OCR（默认）/ scan=出干净图")
+    String profile = "layout";
+
     @Option(names = "--no-deskew", description = "关闭自动纠斜")
     boolean noDeskew;
 
-    @Option(names = "--no-crop", description = "关闭自动裁边")
-    boolean noCrop;
+    @Option(names = "--crop", negatable = true,
+            description = "自动裁白边。layout 档默认关（裁掉页眉页脚与页码会丢版面），scan 档默认开")
+    Boolean crop;
 
     @Option(names = "--no-clean", description = "关闭底色压平")
     boolean noClean;
 
-    @Option(names = "--despeckle", description = "3x3 中值去斑点（文字页建议开启，较慢）")
+    @Option(names = "--despeckle", description = "3x3 中值去斑点（会吃掉标点与细笔画，对 OCR 慎用）")
     boolean despeckle;
 
-    @Option(names = "--sharpen", description = "USM 锐化强度 0~1.5，0 关闭（默认 ${DEFAULT-VALUE}）")
-    double sharpen = 0.5;
+    @Option(names = "--sharpen", description = "USM 锐化强度 0~1.5。layout 档默认 0，scan 档默认 0.5")
+    Double sharpen;
+
+    @Option(names = "--transform", negatable = true,
+            description = "写 transform.jsonl（每页角度与画布尺寸，用于把 OCR 坐标映射回原页）")
+    Boolean transform;
 
     @Option(names = "--preset", description = "处理强度：auto / text / photo（默认 ${DEFAULT-VALUE}）")
     String preset = "auto";
@@ -112,16 +120,29 @@ public class Main implements Callable<Integer> {
             System.err.println("--preset 只接受 auto/text/photo");
             return 2;
         }
+        if (!"layout".equalsIgnoreCase(profile) && !"scan".equalsIgnoreCase(profile)) {
+            System.err.println("--profile 只接受 layout/scan");
+            return 2;
+        }
         Files.createDirectories(output);
 
+        boolean layoutMode = !"scan".equalsIgnoreCase(profile);
+        boolean doCrop = crop != null ? crop : !layoutMode;
+        double sharpenAmount = sharpen != null ? sharpen : (layoutMode ? 0.0 : 0.5);
+        boolean writeTransform = transform != null ? transform : layoutMode;
+
         Pipeline.Options options = new Pipeline.Options(
-                !noDeskew, maxAngle, !noCrop, !noClean, despeckle, sharpen, preset);
+                !noDeskew, maxAngle, doCrop, !noClean, despeckle, sharpenAmount, preset);
 
         Path metricsFile = output.resolve("metrics.csv");
         if (metrics && !Files.exists(metricsFile)) {
             Files.writeString(metricsFile, "page,file,width,height,angle_deg,confidence,rotated,"
                     + "crop_x,crop_y,crop_w,crop_h,ink_ratio,photo_ratio,preset,elapsed_ms,file_out\n",
                     StandardCharsets.UTF_8);
+        }
+        Path transformFile = output.resolve("transform.jsonl");
+        if (writeTransform) {
+            Files.writeString(transformFile, "", StandardCharsets.UTF_8);
         }
 
         long started = System.currentTimeMillis();
@@ -145,7 +166,8 @@ public class Main implements Callable<Integer> {
                     pagesFailed++;
                     continue;
                 }
-                pagesDone += handleImage(GrayImage.from(bi), stem(f), 1, options, metricsFile);
+                pagesDone += handleImage(GrayImage.from(bi), stem(f), 1, -1, options, metricsFile,
+                        writeTransform ? transformFile : null);
             }
         } else if (extension(input).equalsIgnoreCase("pdf")) {
             try (PDDocument doc = Loader.loadPDF(input.toFile())) {
@@ -155,7 +177,8 @@ public class Main implements Callable<Integer> {
                 int to = lastPage <= 0 ? total : Math.min(total, lastPage);
                 for (int p = from; p <= to; p++) {
                     BufferedImage bi = renderer.renderImageWithDPI(p - 1, dpi, ImageType.GRAY);
-                    pagesDone += handleImage(GrayImage.from(bi), stem(input), p, options, metricsFile);
+                    pagesDone += handleImage(GrayImage.from(bi), stem(input), p, dpi, options, metricsFile,
+                            writeTransform ? transformFile : null);
                 }
             }
         } else {
@@ -164,7 +187,8 @@ public class Main implements Callable<Integer> {
                 System.err.println("无法读取图片: " + input);
                 return 2;
             }
-            pagesDone += handleImage(GrayImage.from(bi), stem(input), 1, options, metricsFile);
+            pagesDone += handleImage(GrayImage.from(bi), stem(input), 1, -1, options, metricsFile,
+                    writeTransform ? transformFile : null);
         }
 
         long elapsed = System.currentTimeMillis() - started;
@@ -175,9 +199,9 @@ public class Main implements Callable<Integer> {
         return pagesFailed == 0 ? 0 : 1;
     }
 
-    /** 处理并写出一页；返回成功页数（0/1）。 */
-    private int handleImage(GrayImage raw, String baseName, int pageNo,
-                            Pipeline.Options options, Path metricsFile) {
+    /** 处理并写出一页；返回成功页数（0/1）。sourceDpi 为 -1 表示输入不是 PDF。 */
+    private int handleImage(GrayImage raw, String baseName, int pageNo, int sourceDpi,
+                            Pipeline.Options options, Path metricsFile, Path transformFile) {
         String name = String.format("%s_p%04d", baseName, pageNo);
         long t0 = System.currentTimeMillis();
         try {
@@ -213,6 +237,27 @@ public class Main implements Callable<Integer> {
                         outcome.stats().inkRatio() * 100, outcome.presetUsed(),
                         System.currentTimeMillis() - t0, target.getFileName());
             }
+
+            if (transformFile != null) {
+                BorderCropper.Box box = outcome.box();
+                String line = String.format(Locale.ROOT,
+                        "{\"page\":%d,\"file\":\"%s\",\"out\":\"%s\",\"src_w\":%d,\"src_h\":%d,"
+                                + "\"dst_w\":%d,\"dst_h\":%d,\"angle_deg\":%.2f,\"rotated\":%s,"
+                                + "\"pre_rotate\":%.2f,\"fill\":%d,\"dpi\":%d,"
+                                + "\"crop_x\":%d,\"crop_y\":%d,\"crop_w\":%d,\"crop_h\":%d}%n",
+                        pageNo, baseName, target.getFileName(),
+                        outcome.sourceWidth(), outcome.sourceHeight(),
+                        outcome.image().width, outcome.image().height,
+                        outcome.angle(), outcome.rotated(), preRotate, outcome.fillLevel(),
+                        sourceDpi,
+                        box == null ? -1 : box.x(), box == null ? -1 : box.y(),
+                        box == null ? -1 : box.w(), box == null ? -1 : box.h());
+                try (BufferedWriter w = Files.newBufferedWriter(transformFile, StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.APPEND)) {
+                    w.write(line);
+                }
+            }
+
             return 1;
         } catch (IOException | RuntimeException e) {
             System.err.println("处理失败 " + name + ": " + e.getMessage());

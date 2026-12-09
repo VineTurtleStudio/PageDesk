@@ -1,8 +1,11 @@
 package io.github.IronPlumeInk.pagedesk;
 
 /**
- * 单页处理管线。顺序：纠斜 -> 裁边 -> 底色压平 -> 去斑 -> 锐化。
+ * 单页处理管线。顺序：纠斜 -> 统计 -> 裁边（默认关闭）-> 底色压平 -> 去斑 -> 锐化（默认关闭）。
  * 只处理当前这一页，不缓存历史页，长文档内存占用恒定。
+ *
+ * 为 OCR 版面还原，管线只做刚性几何变换（旋转）与灰度定点运算，
+ * 不缩放、不二值化，像素与原始页一一对应。
  */
 public final class Pipeline {
 
@@ -12,7 +15,8 @@ public final class Pipeline {
 
     public record Outcome(GrayImage image, double angle, double confidence, boolean rotated,
                           BorderCropper.Box box, PageStats.Stats stats, String presetUsed,
-                          boolean cleaned, String note) {
+                          boolean cleaned, String note,
+                          int sourceWidth, int sourceHeight, int fillLevel) {
     }
 
     public static final double MIN_ROTATE_ANGLE = 0.15;
@@ -24,9 +28,12 @@ public final class Pipeline {
 
     public static Outcome process(GrayImage input, Options o) {
         GrayImage img = input;
+        int srcW = input.width;
+        int srcH = input.height;
         double angle = 0;
         double confidence = 0;
         boolean rotated = false;
+        int fillLevel = Rotator.borderLevel(input);
         StringBuilder note = new StringBuilder();
 
         if (o.deskew()) {
@@ -34,7 +41,7 @@ public final class Pipeline {
             angle = r.angleDeg();
             confidence = r.confidence();
             if (r.reliable() && Math.abs(r.angleDeg()) >= MIN_ROTATE_ANGLE) {
-                img = Rotator.rotate(img, r.angleDeg());
+                img = Rotator.rotate(img, r.angleDeg(), fillLevel);
                 rotated = true;
             } else if (!r.reliable()) {
                 note.append("纠斜跳过(置信度不足) ");
@@ -76,6 +83,7 @@ public final class Pipeline {
         double amount = "photo".equals(preset) ? o.sharpen() * 0.6 : o.sharpen();
         Enhancer.unsharp(img, 1.2, amount, 3);
 
-        return new Outcome(img, angle, confidence, rotated, box, stats, preset, cleaned, note.toString().trim());
+        return new Outcome(img, angle, confidence, rotated, box, stats, preset, cleaned,
+                note.toString().trim(), srcW, srcH, fillLevel);
     }
 }
