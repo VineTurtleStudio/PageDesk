@@ -1,0 +1,167 @@
+package io.github.IronPlumeInk.pagedesk;
+
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Random;
+
+/**
+ * 自检：造已知倾斜的合成扫描页，验证纠斜精度与整条管线。
+ * 不依赖 JUnit，直接运行：java -cp "target/classes;target/test-classes" ...SelfCheck
+ */
+public final class SelfCheck {
+
+    private static final int W = 2480;  // A4 @ 300 dpi
+    private static final int H = 3508;
+
+    public static void main(String[] args) throws Exception {
+        Path dir = Path.of("build/selfcheck");
+        Files.createDirectories(dir);
+
+        GrayImage clean = syntheticPage(6, 34, true);
+        ImageIO.write(syntheticPage(6, 34, false).toBufferedImage(), "png", dir.resolve("4_textonly.png").toFile());
+        ImageIO.write(clean.toBufferedImage(), "png", dir.resolve("1_page.png").toFile());
+
+        GrayImage skewed = Rotator.rotate(clean, 3.7);
+        ImageIO.write(skewed.toBufferedImage(), "png", dir.resolve("2_skewed.png").toFile());
+
+        SkewEstimator.Result est = SkewEstimator.estimate(skewed, 10);
+        GrayImage corrected = Rotator.rotate(skewed, est.angleDeg());
+        SkewEstimator.Result residual = SkewEstimator.estimate(corrected, 5);
+
+        Pipeline.Options options = new Pipeline.Options(true, 10, true, true, true, 0.5, "auto");
+        Pipeline.Outcome outcome = Pipeline.process(skewed, options);
+        ImageIO.write(outcome.image().toBufferedImage(), "png", dir.resolve("3_after.png").toFile());
+
+        System.out.printf("样张尺寸        : %dx%d (A4 @300dpi)%n", W, H);
+        System.out.printf("真值倾斜        : %+.2f° (顺时针)%n", 3.7);
+        System.out.printf("估计校正角      : %+.2f°  误差 %.2f°  置信 %.1f  峰强 %.2e  墨迹 %.1f%%%n",
+                est.angleDeg(), Math.abs(est.angleDeg() + 3.7), est.confidence(),
+                est.peakStrength(), est.inkRatio() * 100);
+        System.out.printf("校正后残余倾斜  : %+.2f°%n", residual.angleDeg());
+        System.out.printf("成品            : %dx%d  预设=%s  压平=%s  裁切=%s%n",
+                outcome.image().width, outcome.image().height, outcome.presetUsed(),
+                outcome.cleaned(), outcome.box() != null);
+        System.out.println();
+
+        boolean ok = true;
+        ok &= Math.abs(est.angleDeg() + 3.7) <= 0.30;
+        ok &= Math.abs(residual.angleDeg()) <= 0.20;
+        ok &= printCase("常规文字页", clean, 3.7, 0.30);
+        ok &= printCase("强噪点文字页", syntheticPage(26, 34, true), -2.0, 0.30);
+        ok &= printCase("稀疏文字页", syntheticPage(6, 7, true), 1.2, 0.35);
+        ok &= printCase("纯照片页(应放弃)", syntheticPhotoPage(), 4.0, Double.NaN);
+
+        System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
+        if (!ok) System.exit(1);
+    }
+
+    /** 跑一个已知倾斜的样张；expectNull 表示期望"判定为不可靠、不旋转"。 */
+    private static boolean printCase(String tag, GrayImage page, double skew, double tolerance) {
+        GrayImage rotated = Rotator.rotate(page, skew);
+        SkewEstimator.Result r = SkewEstimator.estimate(rotated, 10);
+        boolean expectSkip = Double.isNaN(tolerance);
+        if (expectSkip) {
+            boolean pass = !r.reliable();
+            System.out.printf("%-12s : 可靠=%s 角度=%+.2f° 峰/点=%.2f 峰强=%.2e 结构=%.2f -> %s%n",
+                    tag, r.reliable(), r.angleDeg(), r.peakPerInk(), r.peakStrength(), r.structure(),
+                    pass ? "PASS" : "FAIL");
+            return pass;
+        }
+        double err = Math.abs(r.angleDeg() + skew);
+        boolean pass = r.reliable() && err <= tolerance;
+        System.out.printf("%-12s : 真值 %+.2f° 估计 %+.2f° 误差 %.2f° 峰/点=%.2f 峰强=%.2e 结构=%.2f -> %s%n",
+                tag, skew, r.angleDeg(), err, r.peakPerInk(), r.peakStrength(), r.structure(),
+                pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    private static GrayImage syntheticPage(int noiseAmp, int lineCount, boolean withPhoto) {
+        BufferedImage rgb = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = rgb.createGraphics();
+        g.setColor(new Color(238, 238, 236));
+        g.fillRect(0, 0, W, H);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setColor(new Color(28, 28, 30));
+        g.setFont(new Font("Microsoft YaHei", Font.PLAIN, 26));
+
+        String[] lines = {
+                "第 4 章  传输层协议",
+                "4.1 可靠传输的基本原理",
+                "TCP 通过序号、确认与超时重传，在不可靠的 IP 之上提供",
+                "面向连接的可靠字节流服务。拥塞控制包含慢启动、拥塞避免、",
+                "快重传与快恢复四个部分，窗口随 ACK 节奏逐步增大。",
+                "4.2 流量控制与滑动窗口",
+                "接收方通过 rwnd 通告可用缓冲，发送方据此限制未确认数据量；",
+                "零窗口探测保证在窗口关闭后仍能恢复传输，避免死锁。",
+                "4.3 连接管理",
+                "三次握手建立连接，四次挥手释放连接，TIME_WAIT 状态需要",
+                "等待 2MSL 以确保旧报文在网络中消失。",
+        };
+        int y = 300;
+        for (int i = 0; i < lineCount; i++) {
+            g.drawString(lines[i % lines.length], 250 + (i % 3) * 6, y);
+            y += 78;
+        }
+        g.setFont(new Font("Microsoft YaHei", Font.BOLD, 42));
+        g.drawString("计算机网络  第 8 版", 250, 200);
+
+        if (withPhoto) {
+            Random rnd = new Random(7);
+            int photoTop = 2560;
+            for (int yy = photoTop; yy < Math.min(H, photoTop + 590); yy++) {
+                for (int xx = 1300; xx < 2180; xx++) {
+                    int v = 70 + (int) (90.0 * (xx - 1300) / 880) + rnd.nextInt(24);
+                    rgb.setRGB(xx, yy, new Color(v, v + 4, v + 10).getRGB());
+                }
+            }
+        }
+        g.dispose();
+
+        GrayImage gray = GrayImage.from(rgb);
+        // 模拟扫描：左暗右亮的照明梯度 + 装订阴影 + 传感器噪点
+        Random noiseRnd = new Random(11);
+        for (int yy = 0; yy < H; yy++) {
+            int row = yy * W;
+            for (int xx = 0; xx < W; xx++) {
+                double illum = 0.80 + 0.20 * ((double) xx / W);
+                double gutter = 1.0 - 0.16 * Math.exp(-Math.pow(xx - W * 0.055, 2)
+                        / (2 * Math.pow(W * 0.035, 2)));
+                int v = (int) Math.round((gray.data[row + xx] & 0xFF) * illum * gutter)
+                        + noiseRnd.nextInt(2 * noiseAmp + 1) - noiseAmp;
+                gray.data[row + xx] = (byte) GrayImage.clamp(v);
+            }
+        }
+        return gray;
+    }
+
+    /** 整页插图：白纸上一块连续渐变照片，没有任何文字行——这是最容易被误判的页型。 */
+    private static GrayImage syntheticPhotoPage() {
+        GrayImage img = new GrayImage(W, H);
+        Random rnd = new Random(3);
+        int left = 340;
+        int top = 520;
+        int right = W - 340;
+        int bottom = H - 520;
+        for (int y = 0; y < img.height; y++) {
+            int row = y * img.width;
+            for (int x = 0; x < img.width; x++) {
+                if (x < left || x >= right || y < top || y >= bottom) {
+                    img.data[row + x] = (byte) 236;
+                    continue;
+                }
+                int v = 55 + (int) (110.0 * (x - left) / (right - left))
+                        + (int) (40.0 * (y - top) / (bottom - top)) + rnd.nextInt(26) - 13;
+                img.data[row + x] = (byte) GrayImage.clamp(v);
+            }
+        }
+        return img;
+    }
+}
+
