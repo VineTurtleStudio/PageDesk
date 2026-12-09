@@ -70,6 +70,7 @@ public final class SelfCheck {
         ok &= checkSplitTransform();
         ok &= checkSources();
         ok &= checkTextLayer();
+        ok &= checkLayout();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -449,6 +450,53 @@ public final class SelfCheck {
                 Files.deleteIfExists(p);
             }
         }
+    }
+
+    /**
+     * 版面结构：双栏页要分出 2 栏、栏缝落在两栏之间、页眉是跨栏块（col=-1）；
+     * 单栏页不能被切成多栏。
+     */
+    private static boolean checkLayout() {
+        GrayImage twoCol = GrayImage.from(MakeInputs.twoColumnPage());
+        LayoutAnalyzer.Result r2 = LayoutAnalyzer.analyze(twoCol, null, false);
+        boolean twoPass = r2.columns() == 2 && r2.multi();
+        int gutterLo = Integer.MAX_VALUE;
+        int gutterHi = -1;
+        if (twoPass) {
+            gutterLo = r2.cols().get(0).box().x1();
+            gutterHi = r2.cols().get(1).box().x0();
+            twoPass &= gutterHi > gutterLo
+                    && gutterLo > twoCol.width * 0.30 && gutterHi < twoCol.width * 0.85;
+            for (LayoutAnalyzer.Column c : r2.cols()) {
+                twoPass &= c.lines().size() >= 8;
+            }
+        }
+        boolean hasSpan = false;
+        for (LayoutAnalyzer.Line l : r2.lines()) {
+            if (l.col() == -1) hasSpan = true;
+        }
+        twoPass &= hasSpan;
+        System.out.printf("%-14s : 栏=%d 行=%d 缝=%d..%d 跨栏行=%s -> %s%n",
+                "双栏版面", r2.columns(), r2.lines().size(), gutterLo, gutterHi,
+                hasSpan, twoPass ? "PASS" : "FAIL");
+
+        LayoutAnalyzer.Result r1 = LayoutAnalyzer.analyze(syntheticPage(0, 14, false), null, false);
+        boolean onePass = r1.columns() == 1 && !r1.multi() && r1.lines().size() >= 8;
+        System.out.printf("%-14s : 栏=%d 行=%d -> %s%n",
+                "单栏版面", r1.columns(), r1.lines().size(), onePass ? "PASS" : "FAIL");
+
+        // 图文混排：插图不能被算成文字行（否则 OCR 会去读照片），且要单独给出图块外框
+        LayoutAnalyzer.Result withPhoto = LayoutAnalyzer.analyze(syntheticPage(0, 14, true), null, false);
+        boolean photoBlock = withPhoto.blocks().size() >= 1 && withPhoto.columns() == 1;
+        if (photoBlock) {
+            LayoutAnalyzer.Box b = withPhoto.blocks().get(0);
+            photoBlock = b.y0() > 2400 && b.y1() < 3300 && b.x1() - b.x0() > 600;
+        }
+        System.out.printf("%-14s : 图块=%d 首块=%s 行=%d -> %s%n",
+                "图文混排", withPhoto.blocks().size(),
+                withPhoto.blocks().isEmpty() ? "-" : withPhoto.blocks().get(0).toString(),
+                withPhoto.lines().size(), photoBlock ? "PASS" : "FAIL");
+        return twoPass && onePass && photoBlock;
     }
 
     /** 原生文字层：文字与逐行外框要能按行取到，坐标落回页面点空间。 */

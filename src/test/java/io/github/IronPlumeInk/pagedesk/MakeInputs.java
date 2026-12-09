@@ -50,6 +50,9 @@ public final class MakeInputs {
         writePng(dirRoot.resolve("page2.png"), -1.2);
         writePng(dirRoot.resolve("page1.png"), 1.0);
 
+        // 双栏页：左栏 x 250..1100，右栏 1330..2230，中间 230px 栏缝
+        ImageIO.write(twoColumnPage(), "png", root.resolve("two_col.png").toFile());
+
         Files.writeString(dirRoot.resolve("photo.heic"), "not really a heic");
         System.out.println("sample inputs written to " + root.toAbsolutePath());
         System.out.println("  multi.tif  3 frames");
@@ -86,6 +89,50 @@ public final class MakeInputs {
             String s = lines[i % lines.length];
             g.drawString(s, 200, y);
             y += 62;
+        }
+        g.dispose();
+        return img;
+    }
+
+    /** 一张 A4@200dpi 的双栏文字页：两栏各 14 行，中间留 230px 栏缝。 */
+    static BufferedImage twoColumnPage() {
+        int w = 1654;
+        int h = 2339;
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,
+                RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setColor(new Color(246, 243, 236));
+        g.fillRect(0, 0, w, h);
+        g.setColor(new Color(30, 30, 30));
+        // 页眉：整行跨栏，用来检验"跨栏块不会填平栏缝"
+        g.setFont(new Font("Serif", Font.PLAIN, 26));
+        g.drawString("JOURNAL OF LAYOUT ANALYSIS   VOL. 12  NO. 3", 250, 170);
+
+        g.setFont(new Font("Serif", Font.PLAIN, 22));
+        String[] left = {
+                "Left column line one has enough words",
+                "to span most of the column width.",
+                "Second paragraph continues here and",
+                "keeps going for several lines so that",
+                "the projection profile has substance.",
+                "Third paragraph adds more text to",
+                "make the column look like real body.",
+        };
+        String[] right = {
+                "Right column starts after the gutter",
+                "and repeats similar content length.",
+                "Reading order must not run across the",
+                "gutter, which is the classic failure.",
+                "Each column should be listed apart",
+                "with its own bounding box and rows.",
+                "That is what layout dot jsonl gives.",
+        };
+        int y = 320;
+        for (int i = 0; i < 14; i++) {
+            g.drawString(left[i % left.length], 250, y);
+            g.drawString(right[i % right.length], 1330, y);
+            y += 70;
         }
         g.dispose();
         return img;

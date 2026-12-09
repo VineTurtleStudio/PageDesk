@@ -68,6 +68,12 @@
             <artifactId>junrar</artifactId>
             <version>${junrar.version}</version>
         </dependency>
+        <!-- junrar 走 slf4j，没绑定就会在每次运行往 stderr 打两行警告；用 nop 绑掉 -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-nop</artifactId>
+            <version>1.7.36</version>
+        </dependency>
     </dependencies>
 
     <build>

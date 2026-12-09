@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.5.0",
+        version = "PageDesk 1.6.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -118,6 +118,13 @@ public class Main implements Callable<Integer> {
     @Option(names = {"-r", "--recursive"}, description = "输入是目录时，连子目录一起扫")
     boolean recursive;
 
+    @Option(names = "--layout",
+            description = "导出版面结构 layout.jsonl：栏位、逐行外框、阅读顺序（帮下游按栏拼接 OCR）")
+    boolean layoutOut;
+
+    @Option(names = "--reading-order", description = "多栏阅读顺序：ltr（默认）/ rtl（竖排、部分日漫）")
+    String readingOrder = "ltr";
+
     @Option(names = "--no-text-layer",
             description = "不导出 PDF 自带文字层（默认把原生 PDF 的文字与逐行外框写成 text.jsonl）")
     boolean noTextLayer;
@@ -132,6 +139,11 @@ public class Main implements Callable<Integer> {
     private Path transformFile;
     private Path textFile;
     private int textLines;
+    private boolean wantLayout;
+    private boolean rtlOrder;
+    private Path layoutFile;
+    private int layoutPages;
+    private int multiColPages;
     private int pagesDone;
     private int pagesFailed;
     private int pagesSkipped;
@@ -206,9 +218,16 @@ public class Main implements Callable<Integer> {
             System.err.println("--split-spread 只接受 auto/off/lr/rl");
             return 2;
         }
+        String orderMode = readingOrder.toLowerCase(Locale.ROOT);
+        if (!List.of("ltr", "rtl").contains(orderMode)) {
+            System.err.println("--reading-order 只接受 ltr/rtl");
+            return 2;
+        }
         Files.createDirectories(output);
         splitEnabled = !"off".equals(splitMode);
         spreadReverse = "rl".equals(splitMode);
+        wantLayout = layoutOut;
+        rtlOrder = "rtl".equals(orderMode);
 
         boolean layoutMode = !"scan".equalsIgnoreCase(profile);
         boolean doCrop = crop != null ? crop : !layoutMode;
@@ -231,6 +250,10 @@ public class Main implements Callable<Integer> {
         textFile = output.resolve("text.jsonl");
         if (!noTextLayer) {
             Files.writeString(textFile, "", StandardCharsets.UTF_8);
+        }
+        layoutFile = output.resolve("layout.jsonl");
+        if (wantLayout) {
+            Files.writeString(layoutFile, "", StandardCharsets.UTF_8);
         }
         if (toPdf != null) {
             pdfTarget = "auto".equalsIgnoreCase(toPdf)
@@ -294,6 +317,10 @@ public class Main implements Callable<Integer> {
                 System.out.printf("文字层 %d 行 -> %s%n", textLines,
                         textFile.getFileName());
             }
+            if (wantLayout) {
+                System.out.printf("版面结构 %d 页（其中 %d 页多栏）-> %s%n",
+                        layoutPages, multiColPages, layoutFile.getFileName());
+            }
             if (!flaggedPages.isEmpty()) {
                 System.out.printf("%n需要复核的页（%d）：%n", flaggedPages.size());
                 for (String s : flaggedPages) System.out.println("  " + s);
@@ -337,7 +364,7 @@ public class Main implements Callable<Integer> {
     private record Piece(GrayImage image, int w, int h, String fileOut, int sub, int subX,
                          int cropX, int cropY, int cropW, int cropH,
                          int contentX, int contentY, int contentW, int contentH,
-                         float pageW, float pageH) {
+                         float pageW, float pageH, LayoutAnalyzer.Result layout) {
     }
 
     private record PageResult(boolean ok, boolean skipped, String skipReason, String error,
@@ -475,8 +502,11 @@ public class Main implements Callable<Integer> {
 
         String fileName = split ? name + "_" + sub + "." + ext : name + "." + ext;
         OutputWriter.write(img, output.resolve(fileName), format, quality);
+        LayoutAnalyzer.Result layout = wantLayout
+                ? LayoutAnalyzer.analyze(img, box, rtlOrder) : null;
         return new Piece(packager != null ? img : null, w, h, fileName, sub, subX,
-                cropX, cropY, cropW, cropH, contentX, contentY, contentW, contentH, pwPt, phPt);
+                cropX, cropY, cropW, cropH, contentX, contentY, contentW, contentH, pwPt, phPt,
+                layout);
     }
 
     private PageResult skipped(Sources.Item job, String name, long t0, String reason) {
@@ -547,16 +577,107 @@ public class Main implements Callable<Integer> {
                         p.contentX(), p.contentY(), p.contentW(), p.contentH());
                 append(transformFile, line);
             }
+            if (wantLayout && p.layout() != null) {
+                writeLayout(r, p);
+            }
             if (!quiet) {
                 String label = r.pieces().size() > 1 ? r.name() + "_" + p.sub() : r.name();
-                System.out.printf("%-18s %4dx%-4d 角=%+5.2f°(置信 %.1f) %s%s%s 墨迹=%.1f%% 预设=%s  %dms -> %s%n",
+                System.out.printf("%-18s %4dx%-4d 角=%+5.2f°(置信 %.1f) %s%s%s 墨迹=%.1f%% 预设=%s%s  %dms -> %s%n",
                         label, p.w(), p.h(), r.angle(), r.confidence(),
                         r.rotated() ? "已旋转 " : "未旋转 ",
                         r.exif() > 1 ? "EXIF=" + r.exif() + " " : "",
                         r.note() == null || r.note().isEmpty() ? "" : "[" + r.note() + "] ",
-                        r.ink() * 100, r.presetUsed(), r.ms(), p.fileOut());
+                        r.ink() * 100, r.presetUsed(),
+                        p.layout() == null ? ""
+                                : String.format(Locale.ROOT, " 栏=%d行=%d%s",
+                                p.layout().columns(), textLinesOf(p.layout()),
+                                imageCountOf(p.layout()) > 0
+                                        ? " 图块=" + imageCountOf(p.layout()) : ""),
+                        r.ms(), p.fileOut());
             }
         }
+    }
+
+    private static int textLinesOf(LayoutAnalyzer.Result ly) {
+        int n = 0;
+        for (LayoutAnalyzer.Line l : ly.lines()) {
+            if ("text".equals(l.kind())) n++;
+        }
+        return n;
+    }
+
+    private static int imageCountOf(LayoutAnalyzer.Result ly) {
+        return ly.blocks().size();
+    }
+
+    /**
+     * 版面结构落盘：一页一片一行，行列坐标都是**输出图**的像素，和 OCR 框同一个空间。
+     * col=-1 的行是整行跨栏块（页眉/页脚/表格），不参与栏内顺序。
+     */
+    private void writeLayout(PageResult r, Piece p) {
+        LayoutAnalyzer.Result ly = p.layout();
+        StringBuilder sb = new StringBuilder(256 + ly.lines().size() * 40);
+        sb.append("{\"page\":\"").append(r.name());
+        if (r.pieces().size() > 1) sb.append("_").append(p.sub());
+        sb.append("\",\"page_no\":").append(r.pageNo())
+                .append(",\"sub\":").append(p.sub())
+                .append(",\"dpi\":").append(r.dpi())
+                .append(",\"w\":").append(p.w()).append(",\"h\":").append(p.h())
+                .append(",\"columns\":").append(ly.columns())
+                .append(",\"multi_column\":").append(ly.multi())
+                .append(",\"reading_order\":\"").append(rtlOrder ? "rtl" : "ltr").append("\"")
+                .append(",\"note\":\"").append(jsonEscape(ly.note() == null ? "" : ly.note()))
+                .append("\",\"cols\":[");
+        for (int i = 0; i < ly.cols().size(); i++) {
+            LayoutAnalyzer.Column c = ly.cols().get(i);
+            if (i > 0) sb.append(',');
+            LayoutAnalyzer.Box b = c.box();
+            sb.append('[').append(b.x0()).append(',').append(b.y0()).append(',')
+                    .append(b.x1()).append(',').append(b.y1()).append(']');
+        }
+        sb.append("],\"boxes\":[");
+        boolean firstBox = true;
+        if (ly.multi()) {
+            // 多栏：按阅读顺序（ltr 左栏先 / rtl 右栏先）逐栏列出栏内文字行
+            for (int ci = 0; ci < ly.cols().size(); ci++) {
+                for (LayoutAnalyzer.Line l : ly.cols().get(ci).lines()) {
+                    if (!"text".equals(l.kind())) continue;
+                    if (!firstBox) sb.append(',');
+                    firstBox = false;
+                    sb.append('[').append(ci).append(',').append(l.x0()).append(',')
+                            .append(l.y0()).append(',').append(l.x1()).append(',')
+                            .append(l.y1()).append(']');
+                }
+            }
+        } else {
+            for (LayoutAnalyzer.Line l : ly.lines()) {
+                if (!"text".equals(l.kind())) continue;
+                if (!firstBox) sb.append(',');
+                firstBox = false;
+                sb.append("[-1,").append(l.x0()).append(',').append(l.y0()).append(',')
+                        .append(l.x1()).append(',').append(l.y1()).append(']');
+            }
+        }
+        sb.append("],\"blocks\":[");
+        for (int i = 0; i < ly.blocks().size(); i++) {
+            if (i > 0) sb.append(',');
+            LayoutAnalyzer.Box b = ly.blocks().get(i);
+            sb.append('[').append(b.x0()).append(',').append(b.y0()).append(',')
+                    .append(b.x1()).append(',').append(b.y1()).append(']');
+        }
+        sb.append("],\"spans\":[");
+        boolean firstSpan = true;
+        for (LayoutAnalyzer.Line l : ly.lines()) {
+            if (!l.span()) continue;
+            if (!firstSpan) sb.append(',');
+            firstSpan = false;
+            sb.append('[').append(l.x0()).append(',').append(l.y0()).append(',')
+                    .append(l.x1()).append(',').append(l.y1()).append(']');
+        }
+        sb.append("]}\n");
+        append(layoutFile, sb.toString());
+        layoutPages++;
+        if (ly.multi()) multiColPages++;
     }
 
     /**
