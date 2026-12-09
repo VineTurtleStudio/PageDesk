@@ -14,9 +14,10 @@ public final class Pipeline {
     }
 
     public record Outcome(GrayImage image, double angle, double confidence, boolean rotated,
-                          BorderCropper.Box box, PageStats.Stats stats, String presetUsed,
-                          boolean cleaned, String note,
-                          int sourceWidth, int sourceHeight, int fillLevel) {
+                          BorderCropper.Box box, boolean cropped, PageStats.Stats stats,
+                          String presetUsed, boolean cleaned, String note,
+                          int sourceWidth, int sourceHeight, int deskWidth, int deskHeight,
+                          int fillLevel) {
     }
 
     public static final double MIN_ROTATE_ANGLE = 0.15;
@@ -56,11 +57,15 @@ public final class Pipeline {
             preset = stats.suggestion().equals("photo") ? "photo" : "text";
         }
 
-        BorderCropper.Box box = null;
+        // 版心永远算：即使不裁边，下游也需要知道"内容区在哪"，才能判断页边距与栏位
+        int deskW = img.width;
+        int deskH = img.height;
+        BorderCropper.Box box = BorderCropper.contentBox(img, 0.015);
+        boolean cropped = false;
         if (o.crop()) {
-            box = BorderCropper.contentBox(img, 0.015);
             if (box != null) {
                 img = BorderCropper.crop(img, box);
+                cropped = true;
             } else {
                 note.append("裁边跳过(找不到可靠包围盒) ");
             }
@@ -83,7 +88,8 @@ public final class Pipeline {
         double amount = "photo".equals(preset) ? o.sharpen() * 0.6 : o.sharpen();
         Enhancer.unsharp(img, 1.2, amount, 3);
 
-        return new Outcome(img, angle, confidence, rotated, box, stats, preset, cleaned,
-                note.toString().trim(), srcW, srcH, fillLevel);
+        // box 始终是"纠斜后画布"坐标系里的版心；裁边时它同时也是裁切框
+        return new Outcome(img, angle, confidence, rotated, box, cropped, stats, preset, cleaned,
+                note.toString().trim(), srcW, srcH, deskW, deskH, fillLevel);
     }
 }

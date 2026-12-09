@@ -36,6 +36,9 @@ java -jar pagedesk.jar -i book.pdf -o out --dpi 400
 
 # 明确要裁边（接受版面损失）
 java -jar pagedesk.jar -i book.pdf -o out --crop
+
+# 长文档多线程（4 页样例：串行 2.7s，4 线程 1.4s）
+java -jar pagedesk.jar -i book.pdf -o out --threads 8
 ```
 
 输入可以是 PDF、单张图片，或一个目录（图片逐个处理，PDF 展开成页）。输出命名 `<原名>_p0001.png`，逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
@@ -60,6 +63,7 @@ java -jar pagedesk.jar -i book.pdf -o out --crop
 | `-q, --quality` | 0.9 | JPEG 质量 |
 | `--first-page` / `--last-page` | 全部 | 只处理部分页 |
 | `--rotate` | 0 | 整册预旋转（0/90/180/270），处理横放扫描 |
+| `--threads` | 1 | 并行处理页数，多核可设 4~8，顺序与记账保持按页序 |
 | `--metrics` | 关 | 写 metrics.csv |
 | `--quiet` | 关 | 只报错误 |
 
@@ -71,22 +75,51 @@ java -jar pagedesk.jar -i book.pdf -o out --crop
 
 ## 把 OCR 框映射回原页
 
-layout 档每页写一行 `transform.jsonl`：
+layout 档每页写一行 `transform.jsonl`，所有坐标都是"哪一级画布"的尺寸，缺一个都对不上：
 
 ```json
-{"page":1,"file":"book","out":"book_p0001.png","src_w":2480,"src_h":3508,
- "dst_w":2936,"dst_h":3830,"angle_deg":-3.75,"rotated":true,
- "pre_rotate":0.00,"fill":212,"dpi":300,
- "crop_x":-1,"crop_y":-1,"crop_w":-1,"crop_h":-1}
+{"page":2,"file":"book","out":"book_p0002.png",
+ "raw_w":2479,"raw_h":3508,"pre_rotate":0.00,"pre_w":2479,"pre_h":3508,
+ "angle_deg":-4.00,"rotated":true,"desk_w":2718,"desk_h":3673,
+ "dst_w":2718,"dst_h":3673,"fill":255,"dpi":300,
+ "crop_x":-1,"crop_y":-1,"crop_w":-1,"crop_h":-1,
+ "content_x":167,"content_y":115,"content_w":2109,"content_h":3448}
 ```
 
-整个管线**只有刚性变换**（旋转 + 平移），没有缩放。输出图上任意点 `(x, y)` 换回原页：
+| 字段 | 含义 |
+| --- | --- |
+| `raw_w/h` | 原页像素尺寸（PDF 按 `--dpi` 渲染后的尺寸） |
+| `pre_rotate`, `pre_w/h` | `--rotate` 预旋转角度与其画布尺寸 |
+| `angle_deg`, `rotated` | 实际施加的纠斜角（未旋转时为 0） |
+| `desk_w/h` | 纠斜后画布尺寸 |
+| `crop_*` | 裁切框（layout 档不裁，为 -1） |
+| `dst_w/h` | 输出图尺寸 |
+| `content_*` | 输出图上的版心（内容区），判断页边距、栏位用 |
+| `fill`, `dpi` | 旋转填充灰度、渲染 DPI |
+
+整个管线**只有刚性变换**（旋转 + 平移），没有缩放。输出图上任意点 `(x, y)` 换回原页，分三步：
 
 \[
-p_{src} = R(-a)\,(p_{out} - c_{out}) + c_{src} + (crop_x, crop_y)
+\begin{aligned}
+p_{desk} &= p_{out} + o_{crop} \\
+p_{pre}  &= R(-a)\,(p_{desk} - c_{desk}) + c_{pre} \\
+p_{raw}  &= R(-a_{pre})\,(p_{pre} - c_{pre}) + c_{raw}
+\end{aligned}
 \]
 
-其中 `R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]`（屏幕坐标顺时针为正，a 取 `angle_deg`），`c_out` 与 `c_src` 分别是输出图与源图的中心。`--rotate` 预旋转为 90° 的整数倍时，再按该角度回转一次即可。
+其中 \(R(\theta)=\begin{bmatrix}\cos\theta & -\sin\theta\\ \sin\theta & \cos\theta\end{bmatrix}\)，屏幕坐标顺时针为正；\(c_{desk}, c_{pre}, c_{raw}\) 是三张画布的中心，\(o_{crop}\) 是裁切偏移（未裁为 0）。
+
+实际用工具，不用自己推：
+
+```bash
+# boxes.csv 就是 OCR 给的框：page,x,y,w,h（表头可留可去）
+java -jar pagedesk.jar map --transform out/transform.jsonl --boxes boxes.csv
+java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   # 从 stdin 读，并输出 PDF 点坐标
+```
+
+`--points` 会把像素按 `px * 72 / dpi` 换成 PDF 点，方便直接塞进 PDF 上的坐标标注。
+
+映射数学有硬校验：自检里放一个已知位置的黑方块，倾斜 → 过管线 → 在输出图里找回来 → 映射回原页，两条路径（不裁 / 裁边）偏差都是 **0.85 px**。
 
 ## 纠斜判据
 
@@ -118,7 +151,7 @@ mvn -B test-compile package
 java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagedesk.SelfCheck
 ```
 
-`SelfCheck` 生成 A4@300dpi 合成样张（中文文字行 + 可选渐变"照片"块 + 左暗右亮照明梯度 + 装订阴影 + 可控噪点），断言四件事：角度误差 <0.3°、可信度达标、纯照片页主动放弃、校正后残余倾斜 <0.2°。样张写到 `build/selfcheck/`。
+`SelfCheck` 生成 A4@300dpi 合成样张（中文文字行 + 可选渐变"照片"块 + 左暗右亮照明梯度 + 装订阴影 + 可控噪点），断言六件事：角度误差 <0.3°、可信度达标、纯照片页主动放弃、校正后残余倾斜 <0.2°、坐标往返偏差 <3px、版心落在页内且不等于整页。样张写到 `build/selfcheck/`。
 
 当前实测：
 
@@ -128,6 +161,8 @@ java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagede
 | 强噪点（±26） | -2.00° | +2.00° | 0.00° | 3.83 |
 | 稀疏（7 行） | +1.20° | -1.15° | 0.05° | 1.54 |
 | 整页插图 | — | 放弃 | — | 0.69 |
+| 坐标往返（不裁 / 裁边） | — | 偏差 0.85 px | — | — |
+| 版心检测 | — | 1035×3503 / 2480×3508 | — | — |
 
 `MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路。
 

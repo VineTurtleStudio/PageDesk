@@ -57,6 +57,9 @@ public final class SelfCheck {
         ok &= printCase("强噪点文字页", syntheticPage(26, 34, true), -2.0, 0.30);
         ok &= printCase("稀疏文字页", syntheticPage(6, 7, true), 1.2, 0.35);
         ok &= printCase("纯照片页(应放弃)", syntheticPhotoPage(), 4.0, Double.NaN);
+        ok &= checkRoundTrip(false);
+        ok &= checkRoundTrip(true);
+        ok &= checkContentBox();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -80,6 +83,105 @@ public final class SelfCheck {
                 tag, skew, r.angleDeg(), err, r.peakPerInk(), r.peakStrength(), r.structure(),
                 pass ? "PASS" : "FAIL");
         return pass;
+    }
+
+    /**
+     * 坐标往返：在页上放一个纯黑方块，位置已知；倾斜后过管线，在输出图里找到这个方块，
+     * 再用 PageTransform 映射回原页，中心点应该回到原位（误差几个像素内）。
+     * 这是对 transform.jsonl 那套数学的硬校验——它错了，OCR 的框就全偏。
+     */
+    private static boolean checkRoundTrip(boolean crop) {
+        GrayImage base = syntheticPage(6, 34, false);
+        int sx = 1900, sy = 3200, sw = 210, sh = 150;
+        for (int y = sy; y < sy + sh; y++) {
+            for (int x = sx; x < sx + sw; x++) {
+                base.data[y * W + x] = (byte) 20;
+            }
+        }
+        GrayImage skewed = Rotator.rotate(base, 3.0);
+        int[] truth = darkBlob(skewed, 70, 100);
+        if (truth == null) {
+            System.out.printf("%-12s : 倾斜页里找不到黑块 -> FAIL%n", crop ? "坐标往返(裁边)" : "坐标往返(原尺寸)");
+            return false;
+        }
+        Pipeline.Options o = new Pipeline.Options(true, 10, crop, false, false, 0, "auto");
+        Pipeline.Outcome out = Pipeline.process(skewed, o);
+        int[] blob = darkBlob(out.image(), 70, 100);
+        if (blob == null) {
+            System.out.printf("%-12s : 输出图里找不到黑块 -> FAIL%n", crop ? "坐标往返(裁边)" : "坐标往返(原尺寸)");
+            return false;
+        }
+        BorderCropper.Box box = out.box();
+        PageTransform xf = new PageTransform(
+                skewed.width, skewed.height, 0, skewed.width, skewed.height,
+                out.rotated() ? out.angle() : 0, out.deskWidth(), out.deskHeight(),
+                out.image().width, out.image().height,
+                out.cropped() && box != null ? box.x() : PageTransform.NO_CROP,
+                out.cropped() && box != null ? box.y() : PageTransform.NO_CROP, 0);
+        double[] c = xf.mapPoint(blob[0] + blob[2] / 2.0, blob[1] + blob[3] / 2.0);
+        double tx = truth[0] + truth[2] / 2.0;
+        double ty = truth[1] + truth[3] / 2.0;
+        double dx = c[0] - tx;
+        double dy = c[1] - ty;
+        double dist = Math.hypot(dx, dy);
+        boolean pass = dist <= 3.0;
+        System.out.printf("%-12s : 黑块中心 (%d,%d) -> 映射 (%.1f,%.1f) 真值 (%d,%d) 偏差 %.2fpx  锁定=%s -> %s%n",
+                crop ? "坐标往返(裁边)" : "坐标往返(原尺寸)",
+                blob[0] + blob[2] / 2, blob[1] + blob[3] / 2, c[0], c[1],
+                (int) tx, (int) ty, dist, out.rotated() ? "是" : "否",
+                pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /** 版心应当框住内容，又不该等于整页（否则等于没检测）。 */
+    private static boolean checkContentBox() {
+        GrayImage page = syntheticPage(6, 34, false);
+        Pipeline.Options o = new Pipeline.Options(false, 10, false, false, false, 0, "auto");
+        Pipeline.Outcome out = Pipeline.process(page, o);
+        BorderCropper.Box box = out.box();
+        boolean pass = box != null
+                && box.x() >= 0 && box.y() >= 0
+                && box.x() + box.w() <= page.width && box.y() + box.h() <= page.height
+                && box.w() > page.width * 0.30 && box.w() < page.width
+                && box.h() > page.height * 0.30 && box.h() < page.height;
+        System.out.printf("%-12s : 版心 %s / 全页 %dx%d -> %s%n", "版心检测",
+                box == null ? "null" : String.format("%d,%d,%dx%d", box.x(), box.y(), box.w(), box.h()),
+                page.width, page.height, pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /** 找输出图里最大的连通"长黑条"块，返回轴对齐包围盒 {x,y,w,h}；找不到返回 null。 */
+    private static int[] darkBlob(GrayImage img, int threshold, int minRun) {
+        int top = -1;
+        int bottom = -1;
+        int left = Integer.MAX_VALUE;
+        int right = -1;
+        for (int y = 0; y < img.height; y++) {
+            int row = y * img.width;
+            int runStart = -1;
+            int bestLen = 0;
+            int bestStart = -1;
+            for (int x = 0; x <= img.width; x++) {
+                boolean dark = x < img.width && (img.data[row + x] & 0xFF) < threshold;
+                if (dark && runStart < 0) {
+                    runStart = x;
+                } else if (!dark && runStart >= 0) {
+                    if (x - runStart > bestLen) {
+                        bestLen = x - runStart;
+                        bestStart = runStart;
+                    }
+                    runStart = -1;
+                }
+            }
+            if (bestLen >= minRun) {
+                if (top < 0) top = y;
+                bottom = y;
+                if (bestStart < left) left = bestStart;
+                if (bestStart + bestLen > right) right = bestStart + bestLen;
+            }
+        }
+        if (top < 0 || right < 0) return null;
+        return new int[]{left, top, right - left, bottom - top + 1};
     }
 
     private static GrayImage syntheticPage(int noiseAmp, int lineCount, boolean withPhoto) {
