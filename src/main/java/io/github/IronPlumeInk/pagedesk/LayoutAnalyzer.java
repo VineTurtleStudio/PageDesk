@@ -62,9 +62,8 @@ public final class LayoutAnalyzer {
     private static final int MIN_FILTER_R = 12;
     /** 比局部底色暗这么多才算墨迹。 */
     private static final int INK_CONTRAST = 32;
-    /** 块内墨迹占比超过这个、且高度超过页高这个比例，判成图像块而不是文字行。 */
+    /** 块内墨迹占比超过这个才算图像块而不是文字行。 */
     private static final double IMAGE_DENSITY = 0.55;
-    private static final double IMAGE_MIN_H = 0.06;
 
     private LayoutAnalyzer() {
     }
@@ -327,7 +326,6 @@ public final class LayoutAnalyzer {
         // ---- 3. 每一带：先看它在栏缝里有没有墨（有墨=真跨栏），没有就按栏切开
         List<Line> lines = new ArrayList<>();
         List<List<Line>> colLines = new ArrayList<>();
-        List<Box> bandBlocks = new ArrayList<>();
         int[][] colBox = new int[nCols][4];
         for (int i = 0; i < nCols; i++) {
             colLines.add(new ArrayList<>());
@@ -366,12 +364,6 @@ public final class LayoutAnalyzer {
                     }
                 }
                 if (bx1 < 0) continue;
-                // 又高又宽的行带不是文字行，是插图/色块被当成一条带（文字行高度只有版心 2~3%）
-                if (band[1] - band[0] >= regionH * IMAGE_MIN_H
-                        && bx1 - bx0 >= regionW * 0.08) {
-                    bandBlocks.add(new Box(bx0 * k, band[0] * k, (bx1 + 1) * k, band[1] * k));
-                    continue;
-                }
                 lines.add(new Line(-1, "span", bx0 * k, band[0] * k, (bx1 + 1) * k, band[1] * k));
                 continue;
             }
@@ -390,12 +382,7 @@ public final class LayoutAnalyzer {
                     }
                 }
                 if (bx1 < 0) continue; // 这一栏在这条带上没有字
-                if (band[1] - band[0] >= regionH * IMAGE_MIN_H
-                        && bx1 - bx0 >= regionW * 0.08) {
-                    bandBlocks.add(new Box(bx0 * k, band[0] * k, (bx1 + 1) * k, band[1] * k));
-                    continue;
-                }
-                Line ln = new Line(c, kindOf(ink, work.width, bx0, band[0], bx1 + 1, band[1], regionH),
+                Line ln = new Line(c, kindOf(ink, work.width, bx0, band[0], bx1 + 1, band[1]),
                         bx0 * k, band[0] * k, (bx1 + 1) * k, band[1] * k);
                 lines.add(ln);
                 colLines.get(c).add(ln);
@@ -407,10 +394,7 @@ public final class LayoutAnalyzer {
         }
 
         // ---- 4. 组装：栏按阅读顺序编号，多栏要站得住脚（每栏至少 2 行）
-        List<Box> allBlocks = new ArrayList<>(blocks);
-        for (Box b : bandBlocks) {
-            if (!overlapsHalf(b, blocks)) allBlocks.add(b);
-        }
+        List<Box> allBlocks = blocks;
         List<Column> out = new ArrayList<>();
         int[] order = rtl ? reversed(nCols) : ascending(nCols);
         int idx = 0;
@@ -473,8 +457,7 @@ public final class LayoutAnalyzer {
      * 块类判定：整块墨迹占比很高（照片、灰度插图、色块）且够高，就不是文字行。
      * 文字行即使密排，笔画也只占外框的 20%~45%。
      */
-    private static String kindOf(byte[] ink, int width, int x0, int y0, int x1, int y1,
-                                 int regionH) {
+    private static String kindOf(byte[] ink, int width, int x0, int y0, int x1, int y1) {
         long area = (long) (x1 - x0) * (y1 - y0);
         if (area <= 0) return "text";
         long dark = 0;
@@ -485,8 +468,7 @@ public final class LayoutAnalyzer {
             }
         }
         double density = (double) dark / area;
-        if (density >= IMAGE_DENSITY && (y1 - y0) >= regionH * IMAGE_MIN_H) return "image";
-        return "text";
+        return density >= IMAGE_DENSITY ? "image" : "text";
     }
 
     private static int countTrue(boolean[] a) {
@@ -495,19 +477,6 @@ public final class LayoutAnalyzer {
             if (b) n++;
         }
         return n;
-    }
-
-    /** b 是否有一半以上面积落在已有图块里（同一条带的两种判法，只保留一份）。 */
-    private static boolean overlapsHalf(Box b, List<Box> others) {
-        long area = (long) (b.x1() - b.x0()) * (b.y1() - b.y0());
-        if (area <= 0) return true;
-        for (Box o : others) {
-            int ix = Math.min(b.x1(), o.x1()) - Math.max(b.x0(), o.x0());
-            int iy = Math.min(b.y1(), o.y1()) - Math.max(b.y0(), o.y0());
-            if (ix <= 0 || iy <= 0) continue;
-            if ((long) ix * iy >= area / 2) return true;
-        }
-        return false;
     }
 
     /** 抹掉一条行带（输出图坐标）在工作图里的墨迹。 */
