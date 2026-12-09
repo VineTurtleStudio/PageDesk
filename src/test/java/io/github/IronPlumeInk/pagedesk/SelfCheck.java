@@ -61,6 +61,10 @@ public final class SelfCheck {
         ok &= checkRoundTrip(true);
         ok &= checkContentBox();
         ok &= checkExif();
+        ok &= checkSplit();
+        ok &= checkBlur();
+        ok &= checkPdf();
+        ok &= checkSplitTransform();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -183,6 +187,201 @@ public final class SelfCheck {
         }
         if (top < 0 || right < 0) return null;
         return new int[]{left, top, right - left, bottom - top + 1};
+    }
+
+    /**
+     * 跨页拆分：四种版面。
+     * 白缝双页、阴影缝双页要切开；单栏横排、跨页整幅插图不能切。
+     * 后两种是误判的主要来源，必须挡住——错切比不切更毁版面。
+     */
+    private static boolean checkSplit() throws Exception {
+        boolean pass = true;
+        String[][] cases = {
+                {"白缝双页", "two-white"}, {"阴影缝双页", "two-shadow"},
+                {"单栏横排", "single"}, {"跨页插图", "photo"}};
+        boolean[] expectSplit = {true, true, false, false};
+        for (int i = 0; i < cases.length; i++) {
+            GrayImage page = spreadPage(cases[i][1]);
+            SpreadSplitter.Result r = SpreadSplitter.detect(page);
+            boolean okOne = r.split() == expectSplit[i];
+            if (okOne && r.split()) {
+                // 切线必须落在两页之间的缝里，偏出去就是切到字上了
+                okOne = r.leftEnd() > page.width * 0.40 && r.leftEnd() < page.width * 0.60
+                        && r.rightStart() > page.width * 0.40 && r.rightStart() < page.width * 0.60;
+            }
+            System.out.printf("%-12s : 版面 %s 切=%s 左止=%d 右起=%d 分=%.2f %s -> %s%n",
+                    "双页拆分", cases[i][0], r.split(), r.leftEnd(), r.rightStart(), r.score(),
+                    r.reason() == null ? "" : "(" + r.reason() + ")",
+                    okOne ? "PASS" : "FAIL");
+            pass &= okOne;
+        }
+        return pass;
+    }
+
+    /** 造一张横向版面：双页（白缝/阴影缝）、单栏、整幅插图。 */
+    private static GrayImage spreadPage(String kind) {
+        int w = 3508; // A4 对折摊开 @300dpi
+        int h = 2480;
+        GrayImage g = new GrayImage(w, h);
+        Random rnd = new Random(11);
+        for (int i = 0; i < g.data.length; i++) {
+            g.data[i] = (byte) (235 + rnd.nextInt(6) - 3);
+        }
+        if (kind.equals("photo")) {
+            // 跨页整幅插图：中间没有"纸"，列 95 分位处处偏低。
+            // 用二维起伏（而不是只有 x 方向的条纹），这样每一列都是有明有暗的真实图案。
+            for (int y = 100; y < h - 100; y++) {
+                int row = y * w;
+                for (int x = 100; x < w - 100; x++) {
+                    double v = 135
+                            + 30 * Math.sin(x / 55.0) * Math.sin(y / 75.0)
+                            + 22 * Math.cos((x + y) / 80.0)
+                            + rnd.nextInt(18);
+                    g.data[row + x] = (byte) GrayImage.clamp((int) v);
+                }
+            }
+            return g;
+        }
+        int leftFrom = 140;
+        int leftTo = 1650;
+        int rightFrom = 1860;
+        int rightTo = 3370;
+        if (kind.equals("single")) {
+            textBlock(g, 140, 3370, 160, h - 160);
+            return g;
+        }
+        textBlock(g, leftFrom, leftTo, 160, h - 160);
+        textBlock(g, rightFrom, rightTo, 160, h - 160);
+        if (kind.equals("two-shadow")) {
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                for (int x = leftTo; x < rightFrom; x++) {
+                    double d = Math.abs(x - (leftTo + rightFrom) / 2.0) / ((rightFrom - leftTo) / 2.0);
+                    int v = (int) (105 + 55 * d);
+                    g.data[row + x] = (byte) GrayImage.clamp(v + rnd.nextInt(6));
+                }
+            }
+        }
+        return g;
+    }
+
+    /** 画一块"文字"：逐行短横线段，行距与字宽像正文。 */
+    private static void textBlock(GrayImage g, int x0, int x1, int y0, int y1) {
+        Random rnd = new Random(x0 * 31L + y0);
+        int lineHeight = 46;
+        int gap = 18;
+        int y = y0 + 20;
+        while (y < y1 - 20) {
+            int x = x0 + 18;
+            while (x < x1 - 18) {
+                int wordLen = 40 + rnd.nextInt(90);
+                int end = Math.min(x1 - 18, x + wordLen);
+                int thick = 9 + rnd.nextInt(3);
+                for (int yy = 0; yy < thick; yy++) {
+                    int row = (y + yy) * g.width;
+                    for (int xx = x; xx < end; xx++) g.data[row + xx] = (byte) 30;
+                }
+                x = end + 14 + rnd.nextInt(10);
+            }
+            y += lineHeight + gap;
+        }
+    }
+
+    /** 清晰页与失焦页的拉普拉斯方差必须分得开。 */
+    private static boolean checkBlur() {
+        GrayImage crisp = syntheticPage(6, 34, false);
+        GrayImage blurred = boxBlur(boxBlur(crisp, 3), 3);
+        double vCrisp = QualityCheck.laplacianVariance(crisp);
+        double vBlur = QualityCheck.laplacianVariance(blurred);
+        boolean pass = vCrisp > QualityCheck.BLUR_THRESHOLD
+                && vBlur < QualityCheck.BLUR_THRESHOLD
+                && vCrisp > vBlur * 3;
+        System.out.printf("%-12s : 清晰 %.1f  失焦 %.1f  阈值 %.0f -> %s%n",
+                "清晰度", vCrisp, vBlur, QualityCheck.BLUR_THRESHOLD, pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    private static GrayImage boxBlur(GrayImage src, int radius) {
+        GrayImage out = new GrayImage(src.width, src.height);
+        int w = src.width;
+        for (int y = 0; y < src.height; y++) {
+            for (int x = 0; x < w; x++) {
+                int sum = 0;
+                int n = 0;
+                for (int dy = -radius; dy <= radius; dy++) {
+                    int yy = y + dy;
+                    if (yy < 0 || yy >= src.height) continue;
+                    for (int dx = -radius; dx <= radius; dx++) {
+                        int xx = x + dx;
+                        if (xx < 0 || xx >= w) continue;
+                        sum += src.data[yy * w + xx] & 0xFF;
+                        n++;
+                    }
+                }
+                out.data[y * w + x] = (byte) (sum / n);
+            }
+        }
+        return out;
+    }
+
+    /** 装回 PDF：页数、页尺寸要对得上原页的物理尺寸。 */
+    private static boolean checkPdf() throws Exception {
+        Path target = Path.of("build/selfcheck/5_pack.pdf");
+        Files.deleteIfExists(target);
+        try (PdfPackager pack = new PdfPackager(false, 0.9f)) {
+            GrayImage thumb = syntheticPage(6, 14, false).downscale(8);
+            pack.addPage(thumb, 595.28f, 841.89f);
+            pack.addPage(thumb, 841.89f, 595.28f);
+            pack.addPage(thumb, 595.28f, 841.89f);
+            pack.save(target);
+        }
+        try (var doc = org.apache.pdfbox.Loader.loadPDF(target.toFile())) {
+            boolean pass = doc.getNumberOfPages() == 3;
+            var box = doc.getPage(1).getMediaBox();
+            pass &= Math.abs(box.getWidth() - 841.89f) < 2 && Math.abs(box.getHeight() - 595.28f) < 2;
+            System.out.printf("%-12s : 页数 %d 期望 3 第2页 %.0fx%.0fpt -> %s%n",
+                    "PDF打包", doc.getNumberOfPages(), box.getWidth(), box.getHeight(),
+                    pass ? "PASS" : "FAIL");
+            return pass;
+        }
+    }
+
+    /**
+     * 双页切分后的坐标映射：右半页里的点，要能换回原页（整幅画布）上的正确位置。
+     */
+    private static boolean checkSplitTransform() {
+        int w = 3508;
+        int h = 2480;
+        int cut = 1754;
+        double angle = 2.5;
+        PageTransform left = new PageTransform(w, h, 0, w, h, angle, w, h, cut, h, -1, -1, 300);
+        PageTransform right = new PageTransform(w, h, 0, w, h, angle, w, h, w - cut, h,
+                cut, 0, 300);
+        // 右半页坐标 (100,300) -> 整幅画布 (cut+100,300) -> 反旋回原页
+        double[] got = right.mapPoint(100, 300);
+        double[] desk = {cut + 100, 300};
+        double[] want = rotateBack(desk, angle, w / 2.0, h / 2.0);
+        double dx = got[0] - want[0];
+        double dy = got[1] - want[1];
+        double err = Math.hypot(dx, dy);
+        // 左半页偏移为 0，映射路径与普通整页相同
+        double[] gotL = left.mapPoint(100, 300);
+        double[] deskL = {100, 300};
+        double[] wantL = rotateBack(deskL, angle, w / 2.0, h / 2.0);
+        double errL = Math.hypot(gotL[0] - wantL[0], gotL[1] - wantL[1]);
+        boolean pass = err < 1.0 && errL < 1.0;
+        System.out.printf("%-12s : 右半(100,300)->(%.1f,%.1f) 期望(%.1f,%.1f) 偏差 %.2fpx / 左半 %.2fpx -> %s%n",
+                "拆分坐标", got[0], got[1], want[0], want[1], err, errL, pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /** 与 PageTransform 内部一致的逆变换，用来生成期望值。 */
+    private static double[] rotateBack(double[] p, double angleDeg, double fx, double fy) {
+        double a = Math.toRadians(-angleDeg);
+        double dx = p[0] - fx;
+        double dy = p[1] - fy;
+        return new double[]{Math.cos(a) * dx - Math.sin(a) * dy + fx,
+                Math.sin(a) * dx + Math.cos(a) * dy + fy};
     }
 
     /**

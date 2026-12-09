@@ -28,7 +28,79 @@ public final class MakeSamples {
         makeExifJpeg(dir.resolve("1_exif6.jpg"), 6);
         makeGray16(dir.resolve("2_gray16.png"));
         makeProtectedPdf(dir.resolve("3_locked.pdf"), "s3cret");
+        makeSpreadPdf(dir.resolve("4_spread.pdf"));
         System.out.println("样张已写入 " + dir.toAbsolutePath());
+    }
+
+    /**
+     * 三页 PDF：白缝双页 / 阴影缝双页 / 正常竖版单页。
+     * 用来验证跨页拆分、页序与"回写 PDF 后页尺寸是否与原页一致"。
+     */
+    static void makeSpreadPdf(Path out) throws IOException {
+        try (PDDocument doc = new PDDocument()) {
+            addSpreadPage(doc, false);
+            addSpreadPage(doc, true);
+            addPortraitPage(doc);
+            doc.save(out.toFile());
+        }
+    }
+
+    private static void addSpreadPage(PDDocument doc, boolean shadow) throws IOException {
+        int w = 3508;
+        int h = 2480;
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g = img.createGraphics();
+        g.setColor(Color.WHITE);
+        g.fillRect(0, 0, w, h);
+        g.setColor(Color.BLACK);
+        g.setFont(new Font("Serif", Font.PLAIN, 30));
+        // 两页正文各排到自己的页边，中间只留装订线——真实摊开扫描就是这个样子
+        drawColumn(g, 150, 1650, "LEFT PAGE OF A SPREAD");
+        drawColumn(g, 1860, 3360, "RIGHT PAGE OF A SPREAD");
+        if (shadow) {
+            for (int x = 1650; x < 1860; x++) {
+                int v = (int) (255 * (0.35 + 0.5 * Math.abs(x - 1755) / 105.0));
+                g.setColor(new Color(v, v, v));
+                g.drawLine(x, 0, x, h);
+            }
+        }
+        g.dispose();
+        addImagePage(doc, img, 841.89f, 595.28f);
+    }
+
+    private static void addPortraitPage(PDDocument doc) throws IOException {
+        int w = 2480;
+        int h = 3508;
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g = img.createGraphics();
+        g.setColor(Color.WHITE);
+        g.fillRect(0, 0, w, h);
+        g.setColor(Color.BLACK);
+        g.setFont(new Font("Serif", Font.PLAIN, 26));
+        drawColumn(g, 180, 2300, "PORTRAIT PAGE");
+        g.dispose();
+        addImagePage(doc, img, 595.28f, 841.89f);
+    }
+
+    private static void drawColumn(Graphics2D g, int x0, int x1, String title) {
+        g.drawString(title, x0, 120);
+        int span = x1 - x0;
+        for (int i = 0; i < 30; i++) {
+            int y = 200 + i * 70;
+            for (int k = 0; k < 3; k++) {
+                g.drawString("line " + (i + 1) + " sample text", x0 + k * span / 3, y);
+            }
+        }
+    }
+
+    private static void addImagePage(PDDocument doc, BufferedImage img, float wPt, float hPt)
+            throws IOException {
+        PDPage page = new PDPage(new org.apache.pdfbox.pdmodel.common.PDRectangle(wPt, hPt));
+        doc.addPage(page);
+        var xobj = org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory.createFromImage(doc, img);
+        try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+            cs.drawImage(xobj, 0, 0, wPt, hPt);
+        }
     }
 
     /** 画一张"竖排文字"的图，但存成 orientation=6 的 JPEG——正常看图软件会把它转正。 */

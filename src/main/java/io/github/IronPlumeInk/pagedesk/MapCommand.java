@@ -48,7 +48,7 @@ public class MapCommand implements Callable<Integer> {
     @Override
     public Integer call() {
         try {
-            Map<Integer, PageTransform> table = loadTransform(transform);
+            Map<String, PageTransform> table = loadTransform(transform);
             if (table.isEmpty()) {
                 System.err.println("transform.jsonl 里没有可用记录: " + transform);
                 return 2;
@@ -61,7 +61,7 @@ public class MapCommand implements Callable<Integer> {
             } else {
                 ps = System.out;
             }
-            ps.println(points ? "page,x,y,w,h,x_pt,y_pt,w_pt,h_pt" : "page,x,y,w,h");
+            ps.println(points ? "page,sub,x,y,w,h,x_pt,y_pt,w_pt,h_pt" : "page,sub,x,y,w,h");
 
             BufferedReader reader = "-".equals(boxes)
                     ? new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))
@@ -79,18 +79,30 @@ public class MapCommand implements Callable<Integer> {
                     continue;
                 }
                 int page;
+                int sub = 1;
                 double x, y, w, h;
                 try {
-                    page = Integer.parseInt(parts[0].trim());
-                    x = Double.parseDouble(parts[1]);
-                    y = Double.parseDouble(parts[2]);
-                    w = Double.parseDouble(parts[3]);
-                    h = Double.parseDouble(parts[4]);
+                    // 5 列：page,x,y,w,h（单页页图，sub 当 1）
+                    // 6 列：page,sub,x,y,w,h（双页拆分后要指明是左半还是右半）
+                    if (parts.length >= 6) {
+                        page = Integer.parseInt(parts[0].trim());
+                        sub = Integer.parseInt(parts[1].trim());
+                        x = Double.parseDouble(parts[2]);
+                        y = Double.parseDouble(parts[3]);
+                        w = Double.parseDouble(parts[4]);
+                        h = Double.parseDouble(parts[5]);
+                    } else {
+                        page = Integer.parseInt(parts[0].trim());
+                        x = Double.parseDouble(parts[1]);
+                        y = Double.parseDouble(parts[2]);
+                        w = Double.parseDouble(parts[3]);
+                        h = Double.parseDouble(parts[4]);
+                    }
                 } catch (NumberFormatException e) {
                     skipped++;
                     continue;
                 }
-                PageTransform xf = table.get(page);
+                PageTransform xf = table.get(page + ":" + sub);
                 if (xf == null) {
                     skipped++;
                     continue;
@@ -98,12 +110,12 @@ public class MapCommand implements Callable<Integer> {
                 double[] box = xf.mapBox(x, y, w, h);
                 if (points && xf.dpi() > 0) {
                     double scale = 72.0 / xf.dpi();
-                    ps.printf(java.util.Locale.ROOT, "%d,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f%n",
-                            page, box[0], box[1], box[2], box[3],
+                    ps.printf(java.util.Locale.ROOT, "%d,%d,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f%n",
+                            page, sub, box[0], box[1], box[2], box[3],
                             box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale);
                 } else {
-                    ps.printf(java.util.Locale.ROOT, "%d,%.1f,%.1f,%.1f,%.1f%n",
-                            page, box[0], box[1], box[2], box[3]);
+                    ps.printf(java.util.Locale.ROOT, "%d,%d,%.1f,%.1f,%.1f,%.1f%n",
+                            page, sub, box[0], box[1], box[2], box[3]);
                 }
                 mapped++;
             }
@@ -119,8 +131,8 @@ public class MapCommand implements Callable<Integer> {
 
     private static final Pattern NUM = Pattern.compile("\"([a-z_]+)\":\\s*(-?[0-9.]+)");
 
-    private static Map<Integer, PageTransform> loadTransform(Path file) throws IOException {
-        Map<Integer, PageTransform> table = new HashMap<>();
+    private static Map<String, PageTransform> loadTransform(Path file) throws IOException {
+        Map<String, PageTransform> table = new HashMap<>();
         try (BufferedReader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             String line;
             while ((line = r.readLine()) != null) {
@@ -130,7 +142,8 @@ public class MapCommand implements Callable<Integer> {
                 while (m.find()) nums.put(m.group(1), Double.parseDouble(m.group(2)));
                 if (!nums.containsKey("page")) continue;
                 int page = nums.get("page").intValue();
-                table.put(page, new PageTransform(
+                int sub = nums.containsKey("sub") ? nums.get("sub").intValue() : 1;
+                table.put(page + ":" + sub, new PageTransform(
                         i(nums, "raw_w"), i(nums, "raw_h"), d(nums, "pre_rotate"),
                         i(nums, "pre_w"), i(nums, "pre_h"), d(nums, "angle_deg"),
                         i(nums, "desk_w"), i(nums, "desk_h"), i(nums, "dst_w"), i(nums, "dst_h"),

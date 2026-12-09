@@ -39,9 +39,18 @@ java -jar pagedesk.jar -i book.pdf -o out --crop
 
 # 长文档多线程（4 页样例：串行 2.7s，4 线程 1.4s）
 java -jar pagedesk.jar -i book.pdf -o out --threads 8
+
+# 摊开扫描的书：自动拆成单页，日漫从右往左
+java -jar pagedesk.jar -i scan.pdf -o out --split-spread rl
+
+# 处理完回写成一个 PDF（页尺寸与原页一致），直接喂 OCRmyPDF/PaddleOCR
+java -jar pagedesk.jar -i book.pdf -o out --to-pdf
+
+# 双页拆分 + 回写 PDF：一本书的完整链路
+java -jar pagedesk.jar -i scan.pdf -o out --split-spread auto --to-pdf --dpi 400
 ```
 
-输入可以是 PDF、单张图片，或一个目录（图片逐个处理，PDF 展开成页）。输出命名 `<原名>_p0001.png`，逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
+输入可以是 PDF、单张图片，或一个目录（图片逐个处理，PDF 展开成页）。输出命名 `<原名>_p0001.png`（双页拆开后是 `_p0001_1.png` / `_p0001_2.png`），逐页处理写完即释放，不缓存历史页，长文档不会 OOM。
 
 内存峰值约等于"单页 3~4 份灰度图"。压平去背景原本要额外一份整页背景图，现在改成按行流式插值（只留一条横向查找表 + 稀疏的粗网格），600dpi A4 每页省约 70MB。
 
@@ -70,6 +79,9 @@ java -jar pagedesk.jar -i book.pdf -o out --threads 8
 | `--skip-existing` | 关 | 输出已存在则跳过，断点续跑 |
 | `--skip-blank` | 关 | 不输出空白页（墨迹 < 0.4%） |
 | `--no-exif` | 关 | 不按 EXIF Orientation 纠正照片方向 |
+| `--split-spread` | `auto` | 双页摊开自动拆分：`auto` / `off` / `lr`（左先）/ `rl`（右先，日漫） |
+| `--to-pdf` | 关 | 把页图打包回 PDF（`--to-pdf` 即自动命名，也可跟路径） |
+| `--pdf-lossless` | 关 | PDF 内嵌无损 Flate，默认 JPEG |
 | `--metrics` | 关 | 写 metrics.csv |
 | `--quiet` | 关 | 只报错误 |
 
@@ -86,24 +98,26 @@ java -jar pagedesk.jar -i book.pdf -o out --threads 8
 layout 档每页写一行 `transform.jsonl`，所有坐标都是"哪一级画布"的尺寸，缺一个都对不上：
 
 ```json
-{"page":2,"file":"book","out":"book_p0002.png",
+{"page":2,"sub":1,"file":"book","out":"book_p0002.png",
  "raw_w":2479,"raw_h":3508,"pre_rotate":0.00,"pre_w":2479,"pre_h":3508,
  "angle_deg":-4.00,"rotated":true,"desk_w":2718,"desk_h":3673,
- "dst_w":2718,"dst_h":3673,"fill":255,"dpi":300,
+ "dst_w":2718,"dst_h":3673,"fill":255,"dpi":300,"blur":412.6,
  "crop_x":-1,"crop_y":-1,"crop_w":-1,"crop_h":-1,
  "content_x":167,"content_y":115,"content_w":2109,"content_h":3448}
 ```
 
 | 字段 | 含义 |
 | --- | --- |
+| `page`, `sub` | 页号；双页拆开时 `sub` 为 1/2，否则恒为 1 |
 | `raw_w/h` | 原页像素尺寸（PDF 按 `--dpi` 渲染后的尺寸） |
 | `pre_rotate`, `pre_w/h` | `--rotate` 预旋转角度与其画布尺寸 |
 | `angle_deg`, `rotated` | 实际施加的纠斜角（未旋转时为 0） |
 | `desk_w/h` | 纠斜后画布尺寸 |
-| `crop_*` | 裁切框（layout 档不裁，为 -1） |
+| `crop_*` | 该片在纠斜画布上的取图框（不裁、不拆时为 -1） |
 | `dst_w/h` | 输出图尺寸 |
 | `content_*` | 输出图上的版心（内容区），判断页边距、栏位用 |
-| `fill`, `dpi` | 旋转填充灰度、渲染 DPI |
+| `fill`, `dpi` | 旋转填充灰度、渲染 DPI（图片输入按 300 折算） |
+| `blur` | 拉普拉斯方差，<20 提示可能失焦 |
 
 整个管线**只有刚性变换**（旋转 + 平移），没有缩放。输出图上任意点 `(x, y)` 换回原页，分三步：
 
@@ -120,7 +134,7 @@ p_{raw}  &= R(-a_{pre})\,(p_{pre} - c_{pre}) + c_{raw}
 实际用工具，不用自己推：
 
 ```bash
-# boxes.csv 就是 OCR 给的框：page,x,y,w,h（表头可留可去）
+# boxes.csv：page,x,y,w,h；双页拆开的页用 6 列 page,sub,x,y,w,h（表头可留可去）
 java -jar pagedesk.jar map --transform out/transform.jsonl --boxes boxes.csv
 java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   # 从 stdin 读，并输出 PDF 点坐标
 ```
@@ -128,6 +142,43 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 `--points` 会把像素按 `px * 72 / dpi` 换成 PDF 点，方便直接塞进 PDF 上的坐标标注。
 
 映射数学有硬校验：自检里放一个已知位置的黑方块，倾斜 → 过管线 → 在输出图里找回来 → 映射回原页，两条路径（不裁 / 裁边）偏差都是 **0.85 px**。
+
+## 双页摊开：拆还是不拆
+
+摊开扫的书，一页图里有左右两页。不拆就交给 OCR，它会当成"两栏正文"，左右两页的行被交错着读出来。默认 `--split-spread auto` 会自动判断。
+
+判断同时看两个信号，因为装订处的样子不止一种：
+
+- **白缝**：书被压平，缝里是白纸 → 该列墨迹量远低于两侧文字列。
+- **阴影缝**：书页翘起，缝里是一条暗带 → 该列的纸面亮度（列内 95 分位）远低于两侧。
+
+单看任何一个都会误判（只看墨迹，阴影缝被当成"有内容"；只看亮度，跨页整幅插图被当成缝），所以叠了几道硬约束：
+
+| 约束 | 挡住的误判 |
+| --- | --- |
+| 页面宽高比 ≥ 1.15 | 竖版单页根本不用判断 |
+| 缝必须在页宽 32%~68% | 页边空白不当下刀处 |
+| 缝左右各 6% 必须是纸 | 跨页整幅插图 |
+| 缝的宽度 ≤ 页宽 18% | "文字没排到页边"留下的大片空白（在里面下刀会切掉半页字） |
+| 两半各自墨迹 ≥ 2%，且都有 ≥20% 的"整行全白" | 插图、纯色页（文字页才有行距） |
+
+输出命名 `<原名>_p0001_1.png` / `_2.png`，`--split-spread rl` 时 `_1` 是右半（日漫、竖排古籍的阅读顺序）。两半各自有独立的 `transform.jsonl` 记录（`sub=1/2`），坐标仍能映射回整页原图。
+
+阴影缝那条暗带会整段从两半边缘削掉——它是横跨全高的均匀暗列，留着会被 OCR 读成噪点内容。白缝只是白，不削，保留页边距。
+
+判不准就不切，并把原因写进控制台（`疑似双页未切(...)`）。**错切比不切更毁版面**，所以阈值一律偏保守。
+
+## 回写 PDF
+
+`--to-pdf` 把处理后的页图重新装成 PDF：一页一张图，图铺满整页。
+
+- 输入是 PDF 且没裁边：页尺寸沿用**原页 MediaBox 的物理尺寸**（点），所以页码位置、页边距和原书一致。
+- 裁过边（`--profile scan`）或输入是图片：页尺寸 = 图像像素 × 72/dpi，即"看到多少就是多少"。
+- 双页拆开后：两页按各自宽度比例分配原页宽度，合起来仍等于原页宽（实测 A4 摊开 841.9pt 拆成 386.4 + 455.5）。
+
+默认内嵌 JPEG（`-q` 控制质量，OCR 足够，体积小一个数量级）；`--pdf-lossless` 走 Flate 无损。
+
+一个真实的限制：PDFBox 会把已编码的图像流留在内存里直到 `save()`，页数特别多（几百页 600dpi）时内存会跟着涨。真要跑超长文档，先出图、需要时再单独打包。
 
 ## 纠斜判据
 
@@ -163,19 +214,20 @@ java -jar pagedesk.jar map --transform out/transform.jsonl --boxes - --points   
 ```
 需要复核的页（2）：
   1_page_p0001 — 含照片(6%),跳过压平
-  2_skewed_p0002 — 含照片(10%),跳过压平
+  2_skewed_p0002 — 可能失焦(清晰度 7)
 ```
 
-只收录"结果被降级"的页（纠斜判不准、含照片未压平）。"角度可忽略"属正常情况，不进清单——否则整本书每页都被标一遍，等于没有清单。
+只收录"结果被降级"的页：纠斜判不准、含照片未压平、可能失焦。"角度可忽略""疑似双页未切"属正常判断，不进清单——否则整本书每页都被标一遍，等于没有清单。
 
 ## 已知限制
 
 - 整页插图不纠斜（判据主动放弃，属设计选择）。
 - 含照片的页不压平（`photoRatio > 3%` 即跳过），书页底色保留原始灰度。强行统一底色用 `--preset text`，代价是照片被洗掉。
 - 只处理灰度，彩色插图会转灰。要保色不要用这个工具。
-- 不做去装订线、不做镜头畸变校正、不做书页弯曲展平。
+- 双页拆分是启发式的：书页弯曲严重、两页文字都压进缝里、缝被手写批注盖住时会判不出来（此时不切并提示原因）。真要做投影/弯曲展平，需要逐行拟合的 dewarp，不在本工具范围。
+- 回写 PDF 时图像流常驻内存，几百页 600dpi 的文档要留意堆大小。
 - 旋转是刚性变换，插值会让字迹轻微软化；角度 <0.15° 不做旋转正是为了避开这一点。
-- 不内置 OCR。它的定位是 OCR 的前置工序，出图后交给 Folio-OCR 或 VineFolio。
+- 不内置 OCR。它的定位是 OCR 的前置工序，出图后交给 Folio-OCR 或 VineFolio，或直接把 `--to-pdf` 的结果喂 OCRmyPDF。
 
 ## 自检
 
@@ -184,7 +236,7 @@ mvn -B test-compile package
 java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagedesk.SelfCheck
 ```
 
-`SelfCheck` 生成 A4@300dpi 合成样张（中文文字行 + 可选渐变"照片"块 + 左暗右亮照明梯度 + 装订阴影 + 可控噪点），断言六件事：角度误差 <0.3°、可信度达标、纯照片页主动放弃、校正后残余倾斜 <0.2°、坐标往返偏差 <3px、版心落在页内且不等于整页。样张写到 `build/selfcheck/`。
+`SelfCheck` 生成 A4@300dpi 合成样张（中文文字行 + 可选渐变"照片"块 + 左暗右亮照明梯度 + 装订阴影 + 可控噪点），断言：角度误差 <0.3°、可信度达标、纯照片页主动放弃、校正后残余倾斜 <0.2°、坐标往返偏差 <3px、版心落在页内且不等于整页、EXIF 2~8 落点、双页拆分的四种版面、清晰度判据、PDF 打包页尺寸、拆分坐标偏移。样张写到 `build/selfcheck/`。
 
 当前实测：
 
@@ -198,8 +250,12 @@ java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagede
 | 版心检测 | — | 1035×3503 / 2480×3508 | — | — |
 | EXIF 方向 2~8 | — | 四角标记落点全对 | — | — |
 | EXIF APP1 解析 | 6 | 6 | — | — |
+| 双页拆分（白缝 / 阴影缝 / 单栏 / 插图） | — | 切/切/不切/不切，切线在 0.40~0.60 | — | — |
+| 拆分坐标映射 | — | 右半偏移换算偏差 0.00 px | — | — |
+| 清晰度判据 | — | 清晰 1263 / 失焦 1.1，阈值 20 | — | — |
+| PDF 打包 | — | 3 页，横版页 842×595 pt | — | — |
 
-`MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路。
+`MakeTestPdf` 把样张包成 A4 PDF，用来验证 PDF 渲染链路；`MakeSamples` 生成边界样张（EXIF=6 的 JPEG、16 位灰度 PNG、加密 PDF、含白缝/阴影缝/竖版的三页摊开 PDF）；`PdfProbe` 读回 PDF 打印每页物理尺寸，用来核对回写结果。
 
 ## 构建
 
