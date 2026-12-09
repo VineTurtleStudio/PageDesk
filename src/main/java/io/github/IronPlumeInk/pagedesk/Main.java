@@ -2,6 +2,7 @@ package io.github.IronPlumeInk.pagedesk;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import picocli.CommandLine;
@@ -29,7 +30,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.1.0",
+        version = "PageDesk 1.2.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -91,6 +92,18 @@ public class Main implements Callable<Integer> {
     @Option(names = "--threads", description = "并行处理的页数（默认 ${DEFAULT-VALUE}，多核可设 4~8）")
     int threads = 1;
 
+    @Option(names = "--password", description = "加密 PDF 的密码")
+    String password;
+
+    @Option(names = "--skip-existing", description = "输出文件已存在则跳过（断点续跑）")
+    boolean skipExisting;
+
+    @Option(names = "--skip-blank", description = "不输出空白页（墨迹占比 < 0.4%）")
+    boolean skipBlank;
+
+    @Option(names = "--no-exif", description = "不按 EXIF Orientation 纠正照片方向")
+    boolean noExif;
+
     @Option(names = "--metrics", description = "在输出目录写 metrics.csv")
     boolean metrics;
 
@@ -109,6 +122,9 @@ public class Main implements Callable<Integer> {
     private Path transformFile;
     private int pagesDone;
     private int pagesFailed;
+    private int pagesSkipped;
+    private final List<String> failedPages = new ArrayList<>();
+    private final List<String> flaggedPages = new ArrayList<>();
 
     public static void main(String[] args) {
         int code = new CommandLine(new Main()).execute(args);
@@ -141,6 +157,31 @@ public class Main implements Callable<Integer> {
         }
         if (!"layout".equalsIgnoreCase(profile) && !"scan".equalsIgnoreCase(profile)) {
             System.err.println("--profile 只接受 layout/scan");
+            return 2;
+        }
+        if (!"png".equalsIgnoreCase(format) && !"jpg".equalsIgnoreCase(format)
+                && !"jpeg".equalsIgnoreCase(format)) {
+            System.err.println("--format 只接受 png/jpg/jpeg");
+            return 2;
+        }
+        if (dpi < 50 || dpi > 1200) {
+            System.err.println("--dpi 超出合理范围 50~1200: " + dpi);
+            return 2;
+        }
+        if (quality < 0.1f || quality > 1.0f) {
+            System.err.println("--quality 需在 0.1~1.0: " + quality);
+            return 2;
+        }
+        if (maxAngle < 0.5 || maxAngle > 45) {
+            System.err.println("--max-angle 需在 0.5~45: " + maxAngle);
+            return 2;
+        }
+        if (threads < 1 || threads > 64) {
+            System.err.println("--threads 需在 1~64: " + threads);
+            return 2;
+        }
+        if (firstPage < 1 || (lastPage > 0 && lastPage < firstPage)) {
+            System.err.println("页码范围非法: " + firstPage + ".." + lastPage);
             return 2;
         }
         Files.createDirectories(output);
@@ -178,38 +219,52 @@ public class Main implements Callable<Integer> {
                 List<Job> batch = new ArrayList<>();
                 int index = 1;
                 for (Path f : files) {
-                    BufferedImage bi = ImageIO.read(f.toFile());
-                    if (bi == null) {
+                    Loaded bitmap = readBitmap(f);
+                    if (bitmap == null) {
                         pagesFailed++;
                         continue;
                     }
                     // 目录里的每张图当成一"页"，序号递增，transform.jsonl 才能按页查
-                    batch.add(new Job(GrayImage.from(bi), stem(f), index++, -1));
+                    batch.add(new Job(bitmap.img(), stem(f), index++, -1, bitmap.exif()));
                     if (batch.size() >= workers) drain(batch, pool);
                 }
                 drain(batch, pool);
             } else if (extension(input).equalsIgnoreCase("pdf")) {
-                try (PDDocument doc = Loader.loadPDF(input.toFile())) {
-                    PDFRenderer renderer = new PDFRenderer(doc);
-                    int total = doc.getNumberOfPages();
+                PDDocument doc;
+                try {
+                    doc = password == null
+                            ? Loader.loadPDF(input.toFile())
+                            : Loader.loadPDF(input.toFile(), password);
+                } catch (InvalidPasswordException e) {
+                    System.err.println(password == null
+                            ? "PDF 受密码保护，请用 --password 指定密码"
+                            : "PDF 密码错误，或文件已损坏");
+                    return 2;
+                }
+                try (PDDocument opened = doc) {
+                    PDFRenderer renderer = new PDFRenderer(opened);
+                    int total = opened.getNumberOfPages();
                     int from = Math.max(1, firstPage);
                     int to = lastPage <= 0 ? total : Math.min(total, lastPage);
+                    if (to > total) {
+                        System.err.printf("PDF 只有 %d 页，已截到末页%n", total);
+                    }
                     List<Job> batch = new ArrayList<>();
                     for (int p = from; p <= to; p++) {
                         BufferedImage bi = renderer.renderImageWithDPI(p - 1, dpi, ImageType.GRAY);
-                        batch.add(new Job(GrayImage.from(bi), stem(input), p, dpi));
+                        batch.add(new Job(GrayImage.from(bi), stem(input), p, dpi, 1));
                         if (batch.size() >= workers) drain(batch, pool);
                     }
                     drain(batch, pool);
                 }
             } else {
-                BufferedImage bi = ImageIO.read(input.toFile());
-                if (bi == null) {
+                Loaded bitmap = readBitmap(input);
+                if (bitmap == null) {
                     System.err.println("无法读取图片: " + input);
                     return 2;
                 }
                 List<Job> batch = new ArrayList<>();
-                batch.add(new Job(GrayImage.from(bi), stem(input), 1, -1));
+                batch.add(new Job(bitmap.img(), stem(input), 1, -1, bitmap.exif()));
                 drain(batch, pool);
             }
         } finally {
@@ -218,8 +273,16 @@ public class Main implements Callable<Integer> {
 
         long elapsed = System.currentTimeMillis() - started;
         if (!quiet) {
-            System.out.printf("完成 %d 页，失败 %d 页，用时 %.1f s，输出: %s%n",
-                    pagesDone, pagesFailed, elapsed / 1000.0, output.toAbsolutePath());
+            System.out.printf("完成 %d 页，失败 %d 页，跳过 %d 页，用时 %.1f s，输出: %s%n",
+                    pagesDone, pagesFailed, pagesSkipped, elapsed / 1000.0, output.toAbsolutePath());
+            if (!flaggedPages.isEmpty()) {
+                System.out.printf("%n需要复核的页（%d）：%n", flaggedPages.size());
+                for (String s : flaggedPages) System.out.println("  " + s);
+            }
+            if (!failedPages.isEmpty()) {
+                System.out.printf("%n失败的页（%d）：%n", failedPages.size());
+                for (String s : failedPages) System.out.println("  " + s);
+            }
         }
         return pagesFailed == 0 ? 0 : 1;
     }
@@ -257,11 +320,30 @@ public class Main implements Callable<Integer> {
         batch.clear();
     }
 
-    private record Job(GrayImage raw, String baseName, int pageNo, int dpi) {
+    private record Loaded(GrayImage img, int exif) {
     }
 
-    private record PageResult(boolean ok, String error, String name, String baseName, int pageNo,
-                              int dpi, int rawW, int rawH, int preW, int preH, int deskW, int deskH,
+    /** 读一张图片并应用 EXIF 方向；读不出返回 null。 */
+    private Loaded readBitmap(Path f) throws IOException {
+        BufferedImage bi = ImageIO.read(f.toFile());
+        if (bi == null) return null;
+        int exif = 1;
+        String ext = extension(f).toLowerCase(Locale.ROOT);
+        if (!noExif && (ext.equals("jpg") || ext.equals("jpeg")
+                || ext.equals("tif") || ext.equals("tiff"))) {
+            exif = ExifOrientation.read(f);
+        }
+        GrayImage g = GrayImage.from(bi);
+        if (exif > 1) g = ExifOrientation.apply(g, exif);
+        return new Loaded(g, exif);
+    }
+
+    private record Job(GrayImage raw, String baseName, int pageNo, int dpi, int exif) {
+    }
+
+    private record PageResult(boolean ok, boolean skipped, String skipReason, String error,
+                              String name, String baseName, int pageNo, int dpi, int exif,
+                              int rawW, int rawH, int preW, int preH, int deskW, int deskH,
                               int dstW, int dstH, int fill, double angle, double confidence,
                               boolean rotated, BorderCropper.Box box, boolean cropped,
                               double ink, double photo, String presetUsed, long ms,
@@ -270,8 +352,13 @@ public class Main implements Callable<Integer> {
 
     private PageResult processPage(Job job) {
         String name = String.format("%s_p%04d", job.baseName(), job.pageNo());
+        String ext = format.equalsIgnoreCase("jpeg") ? "jpg" : format;
+        Path target = output.resolve(name + "." + ext);
         long t0 = System.currentTimeMillis();
         try {
+            if (skipExisting && Files.exists(target)) {
+                return skipped(job, name, t0, "已存在");
+            }
             GrayImage raw = job.raw();
             int rawW = raw.width;
             int rawH = raw.height;
@@ -284,29 +371,48 @@ public class Main implements Callable<Integer> {
                 OutputWriter.write(pre, output.resolve(name + "_raw.png"), "png", 1f);
             }
             Pipeline.Outcome o = Pipeline.process(pre, options);
-            String ext = format.equalsIgnoreCase("jpeg") ? "jpg" : format;
-            Path target = output.resolve(name + "." + ext);
+            if (skipBlank && o.stats().inkRatio() < 0.004 && o.stats().photoRatio() <= 0.03) {
+                return skipped(job, name, t0, "空白页");
+            }
             OutputWriter.write(o.image(), target, format, quality);
-            return new PageResult(true, null, name, job.baseName(), job.pageNo(), job.dpi(),
-                    rawW, rawH, preW, preH, o.deskWidth(), o.deskHeight(),
-                    o.image().width, o.image().height, o.fillLevel(),
+            return new PageResult(true, false, null, null, name, job.baseName(), job.pageNo(),
+                    job.dpi(), job.exif(), rawW, rawH, preW, preH,
+                    o.deskWidth(), o.deskHeight(), o.image().width, o.image().height, o.fillLevel(),
                     o.angle(), o.confidence(), o.rotated(), o.box(), o.cropped(),
                     o.stats().inkRatio(), o.stats().photoRatio(), o.presetUsed(),
                     System.currentTimeMillis() - t0, target.getFileName().toString(), o.note());
         } catch (IOException | RuntimeException e) {
-            return new PageResult(false, e.getMessage(), name, job.baseName(), job.pageNo(), job.dpi(),
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, null, false, 0, 0, null,
-                    System.currentTimeMillis() - t0, null, null);
+            return new PageResult(false, false, null, e.getMessage(), name, job.baseName(),
+                    job.pageNo(), job.dpi(), job.exif(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    false, null, false, 0, 0, null, System.currentTimeMillis() - t0, null, null);
         }
+    }
+
+    private PageResult skipped(Job job, String name, long t0, String reason) {
+        return new PageResult(true, true, reason, null, name, job.baseName(), job.pageNo(),
+                job.dpi(), job.exif(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, null, false,
+                0, 0, null, System.currentTimeMillis() - t0, null, null);
     }
 
     private void emit(PageResult r) {
         if (!r.ok()) {
             pagesFailed++;
+            failedPages.add(r.name() + " — " + r.error());
             System.err.println("处理失败 " + r.name() + ": " + r.error());
             return;
         }
+        if (r.skipped()) {
+            pagesSkipped++;
+            if (!quiet) System.out.printf("%-16s 跳过（%s）%n", r.name(), r.skipReason());
+            return;
+        }
         pagesDone++;
+        // 只把"结果被降级"的页列出来复核：纠斜判不准、含照片所以没压平。
+        // "角度可忽略"属正常情况，不进清单，否则整本书全被标一遍没有意义。
+        if (r.note() != null
+                && (r.note().contains("置信度不足") || r.note().contains("含照片"))) {
+            flaggedPages.add(r.name() + " — " + r.note());
+        }
         BorderCropper.Box box = r.box();
 
         // 裁边时：crop 原点 = 版心原点；输出图的版心就是整幅
@@ -329,13 +435,14 @@ public class Main implements Callable<Integer> {
         if (wantTransform) {
             String line = String.format(Locale.ROOT,
                     "{\"page\":%d,\"file\":\"%s\",\"out\":\"%s\","
-                            + "\"raw_w\":%d,\"raw_h\":%d,\"pre_rotate\":%.2f,\"pre_w\":%d,\"pre_h\":%d,"
+                            + "\"raw_w\":%d,\"raw_h\":%d,\"exif\":%d,"
+                            + "\"pre_rotate\":%.2f,\"pre_w\":%d,\"pre_h\":%d,"
                             + "\"angle_deg\":%.2f,\"rotated\":%s,\"desk_w\":%d,\"desk_h\":%d,"
                             + "\"dst_w\":%d,\"dst_h\":%d,\"fill\":%d,\"dpi\":%d,"
                             + "\"crop_x\":%d,\"crop_y\":%d,\"crop_w\":%d,\"crop_h\":%d,"
                             + "\"content_x\":%d,\"content_y\":%d,\"content_w\":%d,\"content_h\":%d}%n",
                     r.pageNo(), r.baseName(), r.fileOut(),
-                    r.rawW(), r.rawH(), preRotate, r.preW(), r.preH(),
+                    r.rawW(), r.rawH(), r.exif(), preRotate, r.preW(), r.preH(),
                     r.rotated() ? r.angle() : 0.0, r.rotated(), r.deskW(), r.deskH(),
                     r.dstW(), r.dstH(),
                     r.fill(), r.dpi(), cropX, cropY, cropW, cropH,
@@ -343,9 +450,10 @@ public class Main implements Callable<Integer> {
             append(transformFile, line);
         }
         if (!quiet) {
-            System.out.printf("%-16s %4dx%-4d 角=%+5.2f°(置信 %.1f) %s%s 墨迹=%.1f%% 预设=%s  %dms -> %s%n",
+            System.out.printf("%-16s %4dx%-4d 角=%+5.2f°(置信 %.1f) %s%s%s 墨迹=%.1f%% 预设=%s  %dms -> %s%n",
                     r.name(), r.dstW(), r.dstH(), r.angle(), r.confidence(),
                     r.rotated() ? "已旋转 " : "未旋转 ",
+                    r.exif() > 1 ? "EXIF=" + r.exif() + " " : "",
                     r.note() == null || r.note().isEmpty() ? "" : "[" + r.note() + "] ",
                     r.ink() * 100, r.presetUsed(), r.ms(), r.fileOut());
         }

@@ -42,17 +42,48 @@ public final class BackgroundFlattener {
         if (p90 - median > 40) return false;
 
         int radius = Math.max(1, coarse.width / 40);
-        GrayImage background = toImage(maxFilter(coarse, radius), coarse.width, coarse.height)
-                .resizeBilinear(img.width, img.height);
+        int cw = coarse.width;
+        int ch = coarse.height;
+        GrayImage background = toImage(maxFilter(coarse, radius), cw, ch);
 
-        for (int i = 0; i < img.data.length; i++) {
-            int v = img.data[i] & 0xFF;
-            int b = background.data[i] & 0xFF;
-            int den = Math.max(b, 96);
-            // 增益上限 1.6：极暗页强行拉到纯白会把淡墨笔画一起抬没，
-            // 那样 OCR 反而漏字，宁可留一点灰底。
-            int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
-            img.data[i] = (byte) GrayImage.clamp((v * gain + 128) >> 8);
+        // 逐行把粗网格双线性放大后直接做除法，不再生成整页 int[]/GrayImage 背景，
+        // 600dpi A4 单页因此省下约 70MB 临时内存。
+        int w = img.width;
+        int h = img.height;
+        int[] x0i = new int[w];
+        int[] x1i = new int[w];
+        double[] xw = new double[w];
+        for (int x = 0; x < w; x++) {
+            double gx = (w > 1) ? (double) x / (w - 1) * (cw - 1) : 0;
+            int i0 = (int) gx;
+            x0i[x] = i0;
+            x1i[x] = Math.min(i0 + 1, cw - 1);
+            xw[x] = gx - i0;
+        }
+        byte[] bg = background.data;
+        for (int y = 0; y < h; y++) {
+            double gy = (h > 1) ? (double) y / (h - 1) * (ch - 1) : 0;
+            int y0 = (int) gy;
+            int y1 = Math.min(y0 + 1, ch - 1);
+            double wy = gy - y0;
+            int r0 = y0 * cw;
+            int r1 = y1 * cw;
+            int rowOff = y * w;
+            for (int x = 0; x < w; x++) {
+                int a0 = bg[r0 + x0i[x]] & 0xFF;
+                int a1 = bg[r0 + x1i[x]] & 0xFF;
+                int b0 = bg[r1 + x0i[x]] & 0xFF;
+                int b1 = bg[r1 + x1i[x]] & 0xFF;
+                double top = a0 * (1 - xw[x]) + a1 * xw[x];
+                double bottom = b0 * (1 - xw[x]) + b1 * xw[x];
+                int den = (int) Math.round(top * (1 - wy) + bottom * wy);
+                den = Math.max(den, 96);
+                // 增益上限 1.6：极暗页强行拉到纯白会把淡墨笔画一起抬没，
+                // 那样 OCR 反而漏字，宁可留一点灰底。
+                int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
+                int v = img.data[rowOff + x] & 0xFF;
+                img.data[rowOff + x] = (byte) GrayImage.clamp((v * gain + 128) >> 8);
+            }
         }
         return true;
     }

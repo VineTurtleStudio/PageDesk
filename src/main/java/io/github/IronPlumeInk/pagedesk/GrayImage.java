@@ -2,6 +2,7 @@ package io.github.IronPlumeInk.pagedesk;
 
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
+import java.awt.image.DataBufferUShort;
 
 /**
  * 8 位灰度图，行主序，0=黑 255=白。
@@ -50,6 +51,17 @@ public final class GrayImage {
             byte[] copy = new byte[w * h];
             System.arraycopy(srcBytes, 0, copy, 0, w * h);
             return new GrayImage(w, h, copy);
+        }
+        // 16 位灰（扫描 TIFF/PNG 常见）：走 getRGB 会被线性->sRGB 抬亮中间调，
+        // 直接取高字节才与原文件亮度一致。
+        if (src.getType() == BufferedImage.TYPE_USHORT_GRAY
+                && src.getRaster().getDataBuffer() instanceof DataBufferUShort db) {
+            short[] s = db.getData();
+            GrayImage out = new GrayImage(w, h);
+            for (int i = 0; i < w * h; i++) {
+                out.data[i] = (byte) ((s[i] & 0xFFFF) >> 8);
+            }
+            return out;
         }
         GrayImage out = new GrayImage(w, h);
         int[] argb = new int[w * h];

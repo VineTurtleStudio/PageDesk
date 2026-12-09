@@ -60,6 +60,7 @@ public final class SelfCheck {
         ok &= checkRoundTrip(false);
         ok &= checkRoundTrip(true);
         ok &= checkContentBox();
+        ok &= checkExif();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -182,6 +183,98 @@ public final class SelfCheck {
         }
         if (top < 0 || right < 0) return null;
         return new int[]{left, top, right - left, bottom - top + 1};
+    }
+
+    /**
+     * EXIF 方向：在左上角放一个黑块，按方向变换后看黑块落到哪个角。
+     * 方向搞反（顺/逆时针）是最容易出而又最难肉眼发现的错，所以逐值断言。
+     */
+    private static boolean checkExif() throws Exception {
+        int w = 200;
+        int h = 300;
+        int marker = 24;
+        GrayImage src = new GrayImage(w, h);
+        for (int i = 0; i < src.data.length; i++) src.data[i] = (byte) 240;
+        for (int y = 0; y < marker; y++) {
+            for (int x = 0; x < marker; x++) src.data[y * w + x] = (byte) 20;
+        }
+
+        // 每个方向下，源左上角应落到的角
+        String[] expect = {null, "TL", "TR", "BR", "BL", "TL", "TR", "BR", "BL"};
+        boolean pass = true;
+        for (int o = 2; o <= 8; o++) {
+            GrayImage out = ExifOrientation.apply(src, o);
+            boolean swap = o >= 5;
+            int ow = swap ? h : w;
+            int oh = swap ? w : h;
+            if (out.width != ow || out.height != oh) {
+                System.out.printf("%-12s : 方向 %d 尺寸 %dx%d 期望 %dx%d -> FAIL%n",
+                        "EXIF方向", o, out.width, out.height, ow, oh);
+                pass = false;
+                continue;
+            }
+            String landed = cornerOfDark(out, marker);
+            boolean okOne = expect[o].equals(landed);
+            if (!okOne) {
+                System.out.printf("%-12s : 方向 %d 黑块落在 %s 期望 %s -> FAIL%n",
+                        "EXIF方向", o, landed, expect[o]);
+                pass = false;
+            }
+        }
+        if (pass) System.out.printf("%-12s : 方向 2~8 黑块落点全部正确 -> PASS%n", "EXIF方向");
+
+        // 解析：写一个带 Orientation=6 的 JPEG，再读回来
+        Path tmp = Files.createTempFile("pagedesk-exif", ".jpg");
+        try {
+            BufferedImage rgb = new BufferedImage(120, 160, BufferedImage.TYPE_INT_RGB);
+            java.awt.Graphics2D g = rgb.createGraphics();
+            g.setColor(Color.WHITE);
+            g.fillRect(0, 0, 120, 160);
+            g.dispose();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            ImageIO.write(rgb, "jpg", bos);
+            byte[] jpeg = bos.toByteArray();
+            byte[] app1 = MakeSamples.app1Segment(6);
+            byte[] merged = new byte[jpeg.length + app1.length];
+            System.arraycopy(jpeg, 0, merged, 0, 2);
+            System.arraycopy(app1, 0, merged, 2, app1.length);
+            System.arraycopy(jpeg, 2, merged, 2 + app1.length, jpeg.length - 2);
+            Files.write(tmp, merged);
+            int parsed = ExifOrientation.read(tmp);
+            boolean readOk = parsed == 6;
+            System.out.printf("%-12s : APP1 解析 Orientation=%d 期望 6 -> %s%n",
+                    "EXIF解析", parsed, readOk ? "PASS" : "FAIL");
+            pass &= readOk;
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+        return pass;
+    }
+
+    /** 判断暗块落在哪个角，返回 TL/TR/BL/BR（都亮返回 none）。 */
+    private static String cornerOfDark(GrayImage img, int marker) {
+        int m = Math.max(4, marker);
+        boolean tl = darkAt(img, 0, 0, m);
+        boolean tr = darkAt(img, img.width - m, 0, m);
+        boolean bl = darkAt(img, 0, img.height - m, m);
+        boolean br = darkAt(img, img.width - m, img.height - m, m);
+        if (tl) return "TL";
+        if (tr) return "TR";
+        if (bl) return "BL";
+        if (br) return "BR";
+        return "none";
+    }
+
+    private static boolean darkAt(GrayImage img, int x0, int y0, int size) {
+        int dark = 0;
+        int total = 0;
+        for (int y = y0; y < Math.min(y0 + size, img.height); y++) {
+            for (int x = x0; x < Math.min(x0 + size, img.width); x++) {
+                if ((img.data[y * img.width + x] & 0xFF) < 100) dark++;
+                total++;
+            }
+        }
+        return total > 0 && dark > total * 0.5;
     }
 
     private static GrayImage syntheticPage(int noiseAmp, int lineCount, boolean withPhoto) {
