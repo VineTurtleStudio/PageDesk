@@ -237,10 +237,12 @@ public final class Sources {
                 break; // 读到坏帧：已经出去的页保留，后面停在这
             }
             if (bi == null) continue;
+            int pageNo = n == 1 ? index : i + 1;
+            if (n > 1 && !inRange(pageNo)) continue;
             GrayImage g = GrayImage.from(bi);
             if (exif > 1) g = ExifOrientation.apply(g, exif);
             // 单帧图沿用调用方给的序号（目录里的第 N 张），多帧图按帧号
-            sink.accept(new Item(g, base, n == 1 ? index : i + 1, 0, exif, 0f, 0f, List.of()));
+            sink.accept(new Item(g, base, pageNo, 0, exif, 0f, 0f, List.of()));
             count++;
         }
         return count;
@@ -276,17 +278,25 @@ public final class Sources {
 
             String base = stem(file);
             int count = 0;
+            int idx = 0;
             for (ZipEntry e : entries) {
+                idx++;
+                if (!inRange(idx)) continue;
                 byte[] bytes;
                 try (InputStream in = zip.getInputStream(e)) {
                     bytes = in.readAllBytes();
                 }
-                if (emitArchiveImage(file, base, count, e.getName(), bytes, sink)) count++;
+                if (emitArchiveImage(file, base, idx - 1, e.getName(), bytes, sink)) count++;
             }
             if (count == 0) throw new IOException("压缩包里的图片都读不出来");
             return count;
         } catch (java.util.zip.ZipException e) {
-            throw new IOException("压缩包损坏或加密: " + e.getMessage(), e);
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            if (msg.contains("encrypted")) {
+                throw new IOException("这个 ZIP/CBZ 的目录区带加密标记（常见于被改写过的电子书包），"
+                        + "标准解压库读不了；请先用 7-Zip 解压后按图片目录处理", e);
+            }
+            throw new IOException("压缩包损坏: " + msg + "（可先用 7-Zip 解压后按目录处理）", e);
         }
     }
 
@@ -309,11 +319,14 @@ public final class Sources {
 
             String base = stem(file);
             int count = 0;
+            int idx = 0;
             for (var h : entries) {
+                idx++;
+                if (!inRange(idx)) continue;
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
                         (int) Math.min(MAX_ENTRY_BYTES, Math.max(1024, h.getFullUnpackSize())));
                 archive.extractFile(h, out);
-                if (emitArchiveImage(file, base, count, h.getFileName(), out.toByteArray(), sink)) {
+                if (emitArchiveImage(file, base, idx - 1, h.getFileName(), out.toByteArray(), sink)) {
                     count++;
                 }
             }
@@ -330,9 +343,12 @@ public final class Sources {
                      new org.apache.commons.compress.archivers.sevenz.SevenZFile(file.toFile())) {
             String base = stem(file);
             int count = 0;
+            int idx = 0;
             org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry e;
             while ((e = sevenZ.getNextEntry()) != null) {
                 if (e.isDirectory() || !isImageName(e.getName())) continue;
+                idx++;
+                if (!inRange(idx)) continue;
                 if (e.getSize() > MAX_ENTRY_BYTES) {
                     warnings.add(e.getName() + " — 单张过大，已跳过");
                     continue;
@@ -347,13 +363,20 @@ public final class Sources {
                 if (off < bytes.length) {
                     bytes = java.util.Arrays.copyOf(bytes, off);
                 }
-                if (emitArchiveImage(file, base, count, e.getName(), bytes, sink)) count++;
+                if (emitArchiveImage(file, base, idx - 1, e.getName(), bytes, sink)) count++;
             }
             if (count == 0) throw new IOException("压缩包里的图片都读不出来");
             return count;
         } catch (java.io.IOException e) {
             throw new IOException("7z 解包失败（损坏或加密）: " + e.getMessage(), e);
         }
+    }
+
+    /** 页范围对"包内图 = 页"和"多帧 TIFF"同样生效（PDF 在 scanPdf 里各自处理）。
+     *  不加这个，--first-page/--last-page 对 CBZ 无效，一本 181 页的漫画会整本跑一遍。 */
+    private boolean inRange(int pageNo) {
+        if (pageNo < Math.max(1, opts.firstPage())) return false;
+        return opts.lastPage() <= 0 || pageNo <= opts.lastPage();
     }
 
     /** 解出一张图就立刻落成页；失败只记警告，不中断整包。 */

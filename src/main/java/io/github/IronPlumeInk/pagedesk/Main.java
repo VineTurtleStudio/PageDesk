@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.6.0",
+        version = "PageDesk 1.7.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -92,7 +92,7 @@ public class Main implements Callable<Integer> {
     @Option(names = "--skip-existing", description = "输出文件已存在则跳过（断点续跑）")
     boolean skipExisting;
 
-    @Option(names = "--skip-blank", description = "不输出空白页（墨迹占比 < 0.4%）")
+    @Option(names = "--skip-blank", description = "不输出空白页（墨迹占比低于千分之四）")
     boolean skipBlank;
 
     @Option(names = "--no-exif", description = "不按 EXIF Orientation 纠正照片方向")
@@ -119,8 +119,12 @@ public class Main implements Callable<Integer> {
     boolean recursive;
 
     @Option(names = "--layout",
-            description = "导出版面结构 layout.jsonl：栏位、逐行外框、阅读顺序（帮下游按栏拼接 OCR）")
+            description = "导出版面结构 layout.jsonl：栏位、行、段落、缩进、页眉页脚、图块（帮下游拼接 OCR）")
     boolean layoutOut;
+
+    @Option(names = "--layout-overlay",
+            description = "另存一张 <页名>_layout.png：把栏/行/段落/图块框画在页图上，肉眼看判定准不准")
+    boolean layoutOverlay;
 
     @Option(names = "--reading-order", description = "多栏阅读顺序：ltr（默认）/ rtl（竖排、部分日漫）")
     String readingOrder = "ltr";
@@ -226,7 +230,7 @@ public class Main implements Callable<Integer> {
         Files.createDirectories(output);
         splitEnabled = !"off".equals(splitMode);
         spreadReverse = "rl".equals(splitMode);
-        wantLayout = layoutOut;
+        wantLayout = layoutOut || layoutOverlay;
         rtlOrder = "rtl".equals(orderMode);
 
         boolean layoutMode = !"scan".equalsIgnoreCase(profile);
@@ -504,6 +508,11 @@ public class Main implements Callable<Integer> {
         OutputWriter.write(img, output.resolve(fileName), format, quality);
         LayoutAnalyzer.Result layout = wantLayout
                 ? LayoutAnalyzer.analyze(img, box, rtlOrder) : null;
+        if (layoutOverlay && layout != null) {
+            int dot = fileName.lastIndexOf('.');
+            String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+            LayoutOverlay.write(img, layout, output.resolve(stem + "_layout.png"), rtlOrder);
+        }
         return new Piece(packager != null ? img : null, w, h, fileName, sub, subX,
                 cropX, cropY, cropW, cropH, contentX, contentY, contentW, contentH, pwPt, phPt,
                 layout);
@@ -589,8 +598,11 @@ public class Main implements Callable<Integer> {
                         r.note() == null || r.note().isEmpty() ? "" : "[" + r.note() + "] ",
                         r.ink() * 100, r.presetUsed(),
                         p.layout() == null ? ""
-                                : String.format(Locale.ROOT, " 栏=%d行=%d%s",
+                                : String.format(Locale.ROOT, " 栏=%d行=%d段=%d%s%s",
                                 p.layout().columns(), textLinesOf(p.layout()),
+                                p.layout().paras().size(),
+                                vtextCountOf(p.layout()) > 0
+                                        ? " 竖排=" + vtextCountOf(p.layout()) : "",
                                 imageCountOf(p.layout()) > 0
                                         ? " 图块=" + imageCountOf(p.layout()) : ""),
                         r.ms(), p.fileOut());
@@ -608,6 +620,20 @@ public class Main implements Callable<Integer> {
 
     private static int imageCountOf(LayoutAnalyzer.Result ly) {
         return ly.blocks().size();
+    }
+
+    /** 要交给 OCR 的行：正的文字行 + 需要转 90° 才读得通的旋转文字行。 */
+    private static boolean isOcrLine(LayoutAnalyzer.Line l) {
+        return "text".equals(l.kind()) || "vtext".equals(l.kind());
+    }
+
+    /** 90° 旋转的文字块（画册职员表、竖排诗行、书脊字）条数。 */
+    private static int vtextCountOf(LayoutAnalyzer.Result ly) {
+        int n = 0;
+        for (LayoutAnalyzer.Line l : ly.lines()) {
+            if ("vtext".equals(l.kind())) n++;
+        }
+        return n;
     }
 
     /**
@@ -636,27 +662,64 @@ public class Main implements Callable<Integer> {
                     .append(b.x1()).append(',').append(b.y1()).append(']');
         }
         sb.append("],\"boxes\":[");
-        boolean firstBox = true;
+        // 正文行的阅读顺序：多栏按栏（ltr 左栏先 / rtl 右栏先），单栏按 y
+        List<LayoutAnalyzer.Line> boxLines = new ArrayList<>();
         if (ly.multi()) {
-            // 多栏：按阅读顺序（ltr 左栏先 / rtl 右栏先）逐栏列出栏内文字行
-            for (int ci = 0; ci < ly.cols().size(); ci++) {
-                for (LayoutAnalyzer.Line l : ly.cols().get(ci).lines()) {
-                    if (!"text".equals(l.kind())) continue;
-                    if (!firstBox) sb.append(',');
-                    firstBox = false;
-                    sb.append('[').append(ci).append(',').append(l.x0()).append(',')
-                            .append(l.y0()).append(',').append(l.x1()).append(',')
-                            .append(l.y1()).append(']');
+            for (LayoutAnalyzer.Column c : ly.cols()) {
+                for (LayoutAnalyzer.Line l : c.lines()) {
+                    if (isOcrLine(l)) boxLines.add(l);
                 }
             }
         } else {
             for (LayoutAnalyzer.Line l : ly.lines()) {
-                if (!"text".equals(l.kind())) continue;
-                if (!firstBox) sb.append(',');
-                firstBox = false;
-                sb.append("[-1,").append(l.x0()).append(',').append(l.y0()).append(',')
-                        .append(l.x1()).append(',').append(l.y1()).append(']');
+                if (isOcrLine(l)) boxLines.add(l);
             }
+        }
+        StringBuilder align = new StringBuilder("[");
+        StringBuilder kinds = new StringBuilder("[");
+        StringBuilder rots = new StringBuilder("[");
+        for (int i = 0; i < boxLines.size(); i++) {
+            LayoutAnalyzer.Line l = boxLines.get(i);
+            if (i > 0) {
+                sb.append(',');
+                align.append(',');
+                kinds.append(',');
+                rots.append(',');
+            }
+            sb.append('[').append(l.col() < 0 ? (ly.multi() ? 0 : -1) : l.col()).append(',')
+                    .append(l.x0()).append(',').append(l.y0()).append(',')
+                    .append(l.x1()).append(',').append(l.y1()).append(',')
+                    .append(l.indent()).append(',').append(l.cells()).append(']');
+            align.append('"').append(l.align()).append('"');
+            kinds.append('"').append(l.kind()).append('"');
+            // rot：文字是正的给 0，需要先转 90° 才能读的给 90（下游按这个转正再 OCR）
+            rots.append("vtext".equals(l.kind()) ? 90 : 0);
+        }
+        sb.append("],\"align\":").append(align)
+                .append("],\"kind\":").append(kinds)
+                .append("],\"rot\":").append(rots).append(']')
+                .append(",\"paras\":[");
+        for (int i = 0; i < ly.paras().size(); i++) {
+            if (i > 0) sb.append(',');
+            LayoutAnalyzer.Para pa = ly.paras().get(i);
+            sb.append('[').append(pa.col()).append(',').append(pa.x0()).append(',')
+                    .append(pa.y0()).append(',').append(pa.x1()).append(',')
+                    .append(pa.y1()).append(',').append(pa.lines()).append(',')
+                    .append(pa.indent()).append(']');
+        }
+        sb.append("],\"header\":[");
+        for (int i = 0; i < ly.header().size(); i++) {
+            if (i > 0) sb.append(',');
+            LayoutAnalyzer.Box b = ly.header().get(i);
+            sb.append('[').append(b.x0()).append(',').append(b.y0()).append(',')
+                    .append(b.x1()).append(',').append(b.y1()).append(']');
+        }
+        sb.append("],\"footer\":[");
+        for (int i = 0; i < ly.footer().size(); i++) {
+            if (i > 0) sb.append(',');
+            LayoutAnalyzer.Box b = ly.footer().get(i);
+            sb.append('[').append(b.x0()).append(',').append(b.y0()).append(',')
+                    .append(b.x1()).append(',').append(b.y1()).append(']');
         }
         sb.append("],\"blocks\":[");
         for (int i = 0; i < ly.blocks().size(); i++) {

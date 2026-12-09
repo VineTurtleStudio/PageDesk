@@ -496,7 +496,86 @@ public final class SelfCheck {
                 "图文混排", withPhoto.blocks().size(),
                 withPhoto.blocks().isEmpty() ? "-" : withPhoto.blocks().get(0).toString(),
                 withPhoto.lines().size(), photoBlock ? "PASS" : "FAIL");
-        return twoPass && onePass && photoBlock;
+
+        // 90° 旋转的文字块（画册职员表、竖排诗行）：页面上半是正常横排、中间插一块转 90° 的
+        // 文字，要把那块单独认出来，不能让它把整页当成一段巨型文字行。
+        // 反向也要成立：正着的正文页不能报出竖排，否则正常页会被下游整块转一圈。
+        GrayImage turned = mixedRotatedBlock(240);
+        try {
+            javax.imageio.ImageIO.write(turned.toBufferedImage(), "png",
+                    Path.of("build", "selfcheck", "7_rotated.png").toFile());
+        } catch (Exception ignored) {
+            // 落盘失败不影响断言
+        }
+        LayoutAnalyzer.Result rv = LayoutAnalyzer.analyze(turned, null, false);
+        int vtext = 0;
+        for (LayoutAnalyzer.Line l : rv.lines()) {
+            if ("vtext".equals(l.kind())) vtext++;
+        }
+        int upright = 0;
+        for (LayoutAnalyzer.Line l : r1.lines()) {
+            if ("vtext".equals(l.kind())) upright++;
+        }
+        boolean rotPass = vtext >= 3 && upright == 0;
+        System.out.printf("%-14s : 竖排块=%d 栏=%d 行=%d / 正页误报=%d [%dx%d %s] -> %s%n",
+                "旋转文字块", vtext, rv.columns(), rv.lines().size(), upright,
+                turned.width, turned.height, rv.note(), rotPass ? "PASS" : "FAIL");
+
+        return twoPass && onePass && photoBlock && rotPass;
+    }
+
+    /** 空白页（底色 level）＋顶部几行横排正文＋中间一块转 90° 的文字块。 */
+    private static GrayImage mixedRotatedBlock(int paper) {
+        int w = 2480;
+        int h = 3508;
+        GrayImage page = new GrayImage(w, h);
+        java.util.Arrays.fill(page.data, (byte) paper);
+        // 顶部 4 行正常横排
+        for (int i = 0; i < 4; i++) {
+            int y = 220 + i * 70;
+            for (int yy = y; yy < y + 30; yy++) {
+                for (int x = 260; x < 2260; x++) page.data[yy * w + x] = 40;
+            }
+        }
+        // 一块 640x220 的横排文字，旋转 90° 后贴到页面中部
+        GrayImage block = new GrayImage(640, 220);
+        java.util.Arrays.fill(block.data, (byte) paper);
+        for (int i = 0; i < 5; i++) {
+            int y = 16 + i * 41;
+            for (int yy = y; yy < y + 18; yy++) {
+                for (int x = 20; x < 600; x++) block.data[yy * 640 + x] = 40;
+            }
+        }
+        GrayImage turned = rotateQuarter(block);
+        int ox = 900;
+        int oy = 1400;
+        for (int y = 0; y < turned.height; y++) {
+            for (int x = 0; x < turned.width; x++) {
+                page.data[(oy + y) * w + ox + x] = turned.data[y * turned.width + x];
+            }
+        }
+        return page;
+    }
+
+    /** 纯底色页。 */
+    private static GrayImage page(int level) {
+        GrayImage p = new GrayImage(2480, 3508);
+        java.util.Arrays.fill(p.data, (byte) level);
+        return p;
+    }
+
+    /** 整页顺时针转 90°（画册里的职员表就是这个样子）：直接转字节，不经过 Graphics2D。
+     *  走 drawImage 会让 TYPE_BYTE_GRAY 的线性灰度被当 sRGB 抬亮，字会变成浅灰、墨迹判据全失效。 */
+    private static GrayImage rotateQuarter(GrayImage src) {
+        int w = src.height;
+        int h = src.width;
+        GrayImage out = new GrayImage(w, h);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                out.data[y * w + x] = src.data[(src.height - 1 - x) * src.width + y];
+            }
+        }
+        return out;
     }
 
     /** 原生文字层：文字与逐行外框要能按行取到，坐标落回页面点空间。 */
