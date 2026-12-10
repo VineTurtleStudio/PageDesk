@@ -74,6 +74,8 @@ public final class SelfCheck {
         ok &= checkPerspective();
         ok &= checkMixedClean();
         ok &= checkPrintRestore();
+        ok &= checkPrintShadow();
+        ok &= checkStripBands();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -1091,6 +1093,90 @@ public final class SelfCheck {
         return pass && knobPass && edgePass && offPass;
     }
 
+    /**
+     * 宽装订阴影（--profile print）：比局部纸底搜索半径（约 1cm）还宽的一条暗带。
+     *
+     * 这一档以前是不动的：暗带里找不到亮纸，局部纸底就等于暗带自己；更糟的是掩膜把
+     * "整块比纸暗"的图块判成深色插图保护下来，于是那条既不刷白也不变黑（实测 370px
+     * 宽的样张上 25→25、30→30 一个像素没动）。现在按"长条 + 贴页边 = 阴影"把它从
+     * 保护里摘出来再抬回白，要求：暗带里的纸到 250 以上，暗带里的字仍是黑的，
+     * 右边的正文和照片一个像素都不受影响。
+     */
+    private static boolean checkPrintShadow() throws IOException {
+        GrayImage page = syntheticPage(6, 26, true);
+        // 书脊侧 370px 宽的暗带，越靠页边越暗（0.42~0.67 倍）——真实装订阴影的典型形状
+        for (int y = 0; y < H; y++) {
+            int row = y * W;
+            for (int x = 150; x < 520; x++) {
+                double k = 0.42 + 0.25 * (x - 150) / 370.0;
+                page.data[row + x] = (byte) GrayImage.clamp(
+                        (int) Math.round((page.data[row + x] & 0xFF) * k));
+            }
+        }
+        ImageIO.write(page.toBufferedImage(), "png",
+                Path.of("build/selfcheck/11_shadow_dirty.png").toFile());
+
+        GrayImage work = new GrayImage(page.width, page.height, page.data.clone());
+        Pipeline.Outcome out = Pipeline.process(work,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, true));
+        ImageIO.write(out.image().toBufferedImage(), "png",
+                Path.of("build/selfcheck/11_shadow_clean.png").toFile());
+
+        // 暗带内的纸（取 y=100~140 这条空白行，避开标题）：处理前 ~70，处理后应纯白
+        int bandPaperBefore = regionMax(page, 160, 60, 500, 150);
+        int bandPaperAfter = regionMin(out.image(), 160, 60, 500, 150);
+        // 暗带内的正文：字必须还是黑的（纸刷白不能把字一起抬没）
+        int bandInk = regionMin(out.image(), 160, 300, 500, 1300);
+        // 暗带右边那段正文：纸同样要到纯白（暗带处理不该在页面上留分界）
+        int rightPaper = regionMin(out.image(), 700, 60, 1200, 150);
+        double photoDiff = regionMeanDiff(page, out.image(), 1450, 2700, 2050, 3050);
+        boolean pass = out.cleaned() && bandPaperAfter >= 250 && bandInk <= 20
+                && rightPaper == 255 && photoDiff <= 8;
+        System.out.printf("%-14s : 带内纸 %d->%d  带内字 %d  带右纸 %d  照片改动 %.1f -> %s%n",
+                "印刷还原(阴影)", bandPaperBefore, bandPaperAfter, bandInk, rightPaper, photoDiff,
+                pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /**
+     * 暗带里的保护矩形不能一律摘掉：阴影雾是平的，插图有起伏。
+     * 这里直接构造一个掩膜（一平一花两个矩形都在暗带内），看摘掉的是不是只有平的。
+     */
+    private static boolean checkStripBands() {
+        int side = 2000;
+        GrayImage img = new GrayImage(side, side, new byte[side * side]);
+        java.util.Arrays.fill(img.data, (byte) 240);
+        // 左侧暗带：整页高、600 宽，贴左边
+        ShadowLifter.Band band = new ShadowLifter.Band(0, 0, 600, side);
+        // 雾：一片平的灰
+        for (int y = 100; y < 300; y++) {
+            for (int x = 100; x < 500; x++) img.data[y * side + x] = (byte) 120;
+        }
+        // 内容：同样偏暗，但有黑白条纹（起伏 200）
+        for (int y = 600; y < 800; y++) {
+            for (int x = 100; x < 500; x++) img.data[y * side + x] = (byte) ((x / 8) % 2 == 0 ? 30 : 220);
+        }
+
+        int cols = (side + PaperWhitener.TILE - 1) / PaperWhitener.TILE;
+        int rows = cols;
+        boolean[] photo = new boolean[cols * rows];
+        for (int ty = 3; ty <= 9; ty++) for (int tx = 3; tx <= 15; tx++) photo[ty * cols + tx] = true;
+        for (int ty = 18; ty <= 24; ty++) for (int tx = 3; tx <= 15; tx++) photo[ty * cols + tx] = true;
+        int[] rects = {100, 100, 500, 300, 100, 600, 500, 800};
+        PaperWhitener.Mask mask = new PaperWhitener.Mask(cols, rows, photo, rects, 2, 13 * 7 + 13 * 7, 0);
+
+        PaperWhitener.Mask out = ShadowLifter.stripBands(img, mask, new ShadowLifter.Band[]{band});
+        boolean fogDropped = out.rectCount == 1;
+        boolean contentKept = out.rectCount == 1 && out.rects[1] == 600;
+        boolean fogTileFreed = !out.photo[6 * cols + 8];
+        boolean contentTileHeld = out.photo[21 * cols + 8];
+        boolean pass = fogDropped && contentKept && fogTileFreed && contentTileHeld;
+        System.out.printf("%-14s : 雾状矩形摘除=%s  内容矩形保留=%s  图块位=%s/%s -> %s%n",
+                "阴影带掩膜", fogDropped, contentKept, fogTileFreed, contentTileHeld,
+                pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
     /** 区域内小于（或大于等于）阈值的像素个数，用于数墨量。 */
     private static long regionCount(GrayImage img, int x0, int y0, int x1, int y1, int t, boolean below) {
         long n = 0;
@@ -1112,6 +1198,17 @@ public final class SelfCheck {
             }
         }
         return min;
+    }
+
+    private static int regionMax(GrayImage img, int x0, int y0, int x1, int y1) {
+        int max = 0;
+        for (int y = Math.max(0, y0); y < Math.min(img.height, y1); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(img.width, x1); x++) {
+                int v = img.data[y * img.width + x] & 0xFF;
+                if (v > max) max = v;
+            }
+        }
+        return max;
     }
 
     private static double regionMean(GrayImage img, int x0, int y0, int x1, int y1) {

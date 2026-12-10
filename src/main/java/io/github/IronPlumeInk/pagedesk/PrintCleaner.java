@@ -34,10 +34,11 @@ public final class PrintCleaner {
     private static final int FIELD_DIVISOR = 24;
 
     /**
-     * 还原结果：是否做了，以及被当成图块保护下来的页面占比。
-     * 保护占比高说明这页有大块暗区（装订阴影、整版插图），那一条不会被刷白——要在控制台讲出来。
+     * 还原结果：是否做了，被当成图块保护下来的页面占比，以及被当作装订阴影抬回来的面积占比。
+     * 保护占比高说明这页有大块暗区（整版插图），那一条不会被刷白；
+     * 阴影占比高说明有大片纸被整体压暗，已经抬回纯白——两件事要在控制台分开讲。
      */
-    public record Report(boolean cleaned, double protectedRatio) {
+    public record Report(boolean cleaned, double protectedRatio, double shadowRatio) {
     }
 
     /**
@@ -57,7 +58,7 @@ public final class PrintCleaner {
      * @param black 归一化亮度 ≤ 此值判墨（0~255）。
      */
     public static Report restore(GrayImage img, int white, int black) {
-        Report skipped = new Report(false, 0);
+        Report skipped = new Report(false, 0, 0);
         if (white < 20 || white > 255 || black < 0 || black > white - 20) return skipped;
         int w = img.width;
         int h = img.height;
@@ -65,19 +66,34 @@ public final class PrintCleaner {
         int paperLvl = PaperWhitener.paperLevel(img);
         if (paperLvl < 110) return skipped;  // 整页不是"纸 + 墨"
 
-        GrayImage coarse = img.downscale(8);
-        if (coarse.width < 8 || coarse.height < 8) return skipped;
+        if (w / 8 < 8 || h / 8 < 8) return skipped;
 
         // 整页以图为主（漫画/画册/整版插图）不还原：曲线会把照片压成硬调
-        PaperWhitener.Mask mask = PaperWhitener.analyze(img, Pipeline.MAX_PHOTO_RATIO_FOR_MIXED);
-        if (mask == null) return skipped;
+        PaperWhitener.Mask probe = PaperWhitener.analyze(img, Pipeline.MAX_PHOTO_RATIO_FOR_MIXED);
+        if (probe == null) return skipped;
+
+        // 装订阴影/拍摄暗带：先只找出来，不动像素。归一化的纸底必须用没动过的图算，
+        // 否则刷白的那一条会把旁边正常纸的纸底一起带高、边缘留一圈灰。
+        ShadowLifter.Band[] bands = ShadowLifter.detect(img);
+        PaperWhitener.Mask mask = ShadowLifter.stripBands(img, probe, bands);
+        double shadow = 0;
+        for (ShadowLifter.Band b : bands) {
+            shadow += (double) (b.x1() - b.x0()) * (b.y1() - b.y0()) / ((double) w * h);
+        }
         PaperWhitener.RectAlpha alpha = new PaperWhitener.RectAlpha(mask);
         if (Boolean.getBoolean("pagedesk.debug.clean")) {
-            System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d%n",
-                    paperLvl, white, black, mask.rectCount);
+            System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d 阴影带=%d/%.1f%%%n",
+                    paperLvl, white, black, mask.rectCount, bands.length, shadow * 100);
         }
 
+        // 纸底必须在动像素之前算：刷白的暗带会把旁边正常纸的纸底一起带高、边缘留一圈灰。
+        GrayImage coarse = img.downscale(8);
         GrayImage field = BackgroundFlattener.paperField(coarse, FIELD_DIVISOR);
+
+        // 暗带里的纸直接判白：用**原图**的当地纸色判，判据是"≥0.8×当地纸色"，
+        // 笔画远在这条线以下，不动。
+        ShadowLifter.whiten(img, bands);
+
         BackgroundFlattener.normalize(img, field, (x, y, v, paper) -> {
             int den = Math.max(paper, 96);
             int n = (int) Math.min(255L, (255L * v) / den);
@@ -92,7 +108,7 @@ public final class PrintCleaner {
         });
 
         removeSpecks(img, mask);
-        return new Report(true, (double) mask.covered / (mask.cols * mask.rows));
+        return new Report(true, (double) mask.covered / (mask.cols * mask.rows), shadow);
     }
 
     /**

@@ -119,10 +119,14 @@ public final class Pipeline {
                 cleaned = rep.cleaned();
                 if (cleaned) {
                     presetUsed = "print";
-                    // 保护占比高 = 这页有大块暗区（装订阴影/整版插图），那一条不会被刷白，讲清楚
+                    // 保护占比高 = 这页有大块暗区（整版插图），那一条不会被刷白，讲清楚；
+                    // 阴影占比高 = 有整片纸被压暗、已经抬回纯白，这跟"保护"是两回事
                     note.append(rep.protectedRatio() > 0.10
                             ? String.format("印刷还原(保护图块 %.0f%%) ", rep.protectedRatio() * 100)
                             : "印刷还原(纸底纯白) ");
+                    if (rep.shadowRatio() > 0.005) {
+                        note.append(String.format("阴影还原 %.0f%% ", rep.shadowRatio() * 100));
+                    }
                 } else {
                     note.append("印刷还原跳过(整页是图或偏暗) ");
                 }

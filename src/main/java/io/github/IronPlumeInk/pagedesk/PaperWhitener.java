@@ -33,6 +33,14 @@ public final class PaperWhitener {
     private static final int PHOTO_RANGE = 20;
     /** 整块均值比纸色低这么多 -> 深色图块，即便没起伏也当图。 */
     private static final int DARK_TILE = 45;
+    /**
+     * 判"深色图块"时还要求块内起伏不超过这个值。
+     *
+     * 少了这条，密排正文块（一格里 20%~30% 是墨，均值比纸暗 45 以上、起伏却有 180）
+     * 会被当成深色插图保护起来：整段正文既不归一化也不净化，在纯白页上留一片灰。
+     * 深色插图/黑底是"又暗又平"，正文是"又暗又花"，用起伏把两者分开。
+     */
+    private static final int UNIFORM_RANGE = 60;
     /** 局部纸色参考的最大值半径（格）。4 格 ≈ 128px，够跨过照明梯度又不至于把图块吞掉。 */
     private static final int REF_RADIUS = 4;
     /** 连通块占自己外接矩形的比例下限。低于它说明图块是散落在全页的，补成矩形会吞掉正文。 */
@@ -151,7 +159,7 @@ public final class PaperWhitener {
         int[] ref = maxGrid(tileP95, cols, rows, REF_RADIUS);
         for (int i = 0; i < tiles; i++) {
             boolean isPhoto = (tileP95[i] < ref[i] - PHOTO_DROP && tileRange[i] >= PHOTO_RANGE)
-                    || tileMean[i] < ref[i] - DARK_TILE;
+                    || (tileMean[i] < ref[i] - DARK_TILE && tileRange[i] <= UNIFORM_RANGE);
             photo[i] = isPhoto;
             if (isPhoto) photoTiles++;
         }
