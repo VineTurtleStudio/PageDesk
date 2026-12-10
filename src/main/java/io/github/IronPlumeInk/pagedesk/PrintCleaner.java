@@ -24,9 +24,9 @@ public final class PrintCleaner {
     }
 
     /** 归一化后 ≥ 此值就当纸（纯白）。纸面不匀、噪点、透印都在这条线以上。 */
-    static final int WHITE = 210;
+    static final int DEFAULT_WHITE = 210;
     /** 归一化后 ≤ 此值就当墨（纯黑）。 */
-    static final int BLACK = 85;
+    static final int DEFAULT_BLACK = 85;
     /** 孤立黑点的面积上限（像素）与包围盒边长上限，超过就当笔画保留。 */
     private static final int SPECK_AREA = 6;
     private static final int SPECK_SIZE = 3;
@@ -37,10 +37,22 @@ public final class PrintCleaner {
      * @return 是否真的还原了（整页偏暗、或整页以图为主时返回 false，由调用方按"跳过"处理）
      */
     public static boolean clean(GrayImage img) {
+        return clean(img, DEFAULT_WHITE, DEFAULT_BLACK);
+    }
+
+    /**
+     * @param white 归一化亮度 ≥ 此值判纸（0~255）。调高会把浅灰也留在图上（淡笔画保住，纸不那么纯白）；
+     *              调低纸更干净，但很淡的墨会一起消失。
+     * @param black 归一化亮度 ≤ 此值判墨（0~255）。
+     * @return 是否真的还原了（整页偏暗、或整页以图为主时返回 false，由调用方按"跳过"处理）
+     */
+    public static boolean clean(GrayImage img, int white, int black) {
+        if (white < 20 || white > 255 || black < 0 || black > white - 20) return false;
         int w = img.width;
         int h = img.height;
         if (w < 64 || h < 64) return false;
-        if (PaperWhitener.paperLevel(img) < 110) return false;  // 整页不是"纸 + 墨"
+        int paperLvl = PaperWhitener.paperLevel(img);
+        if (paperLvl < 110) return false;  // 整页不是"纸 + 墨"
 
         GrayImage coarse = img.downscale(8);
         if (coarse.width < 8 || coarse.height < 8) return false;
@@ -48,16 +60,20 @@ public final class PrintCleaner {
         // 整页以图为主（漫画/画册/整版插图）不还原：曲线会把照片压成硬调
         PaperWhitener.Mask mask = PaperWhitener.analyze(img, Pipeline.MAX_PHOTO_RATIO_FOR_MIXED);
         if (mask == null) return false;
-        PaperWhitener.AlphaMap alpha = new PaperWhitener.AlphaMap(mask, w, h);
+        PaperWhitener.RectAlpha alpha = new PaperWhitener.RectAlpha(mask);
+        if (Boolean.getBoolean("pagedesk.debug.clean")) {
+            System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d%n",
+                    paperLvl, white, black, mask.rectCount);
+        }
 
         GrayImage field = BackgroundFlattener.paperField(coarse, FIELD_DIVISOR);
         BackgroundFlattener.normalize(img, field, (x, y, v, paper) -> {
             int den = Math.max(paper, 96);
             int n = (int) Math.min(255L, (255L * v) / den);
             int out;
-            if (n >= WHITE) out = 255;
-            else if (n <= BLACK) out = 0;
-            else out = (n - BLACK) * 255 / (WHITE - BLACK);
+            if (n >= white) out = 255;
+            else if (n <= black) out = 0;
+            else out = (n - black) * 255 / (white - black);
             float a = alpha.at(x, y);
             if (a <= 0f) return out;
             if (a >= 1f) return v;          // 照片内部一个像素都不动

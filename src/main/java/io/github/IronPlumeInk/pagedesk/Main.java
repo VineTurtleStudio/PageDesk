@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.10.0",
+        version = "PageDesk 1.11.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -71,6 +71,12 @@ public class Main implements Callable<Integer> {
 
     @Option(names = "--preset", description = "处理强度：auto / text / photo（默认 ${DEFAULT-VALUE}）；photo=整页按图处理，不做图文混排的白底净化")
     String preset = "auto";
+
+    @Option(names = "--print-white", description = "print 档：归一化亮度 ≥ 此值判纸（0~255，默认 ${DEFAULT-VALUE}）。调高能留住很淡的墨，代价是纸不那么纯白")
+    int printWhite = PrintCleaner.DEFAULT_WHITE;
+
+    @Option(names = "--print-black", description = "print 档：归一化亮度 ≤ 此值判墨（0~255，默认 ${DEFAULT-VALUE}）。调低笔画更细更淡")
+    int printBlack = PrintCleaner.DEFAULT_BLACK;
 
     @Option(names = {"-f", "--format"}, description = "输出格式：png / jpg（默认 ${DEFAULT-VALUE}）")
     String format = "png";
@@ -197,6 +203,11 @@ public class Main implements Callable<Integer> {
             System.err.println("--profile 只接受 layout/scan/print");
             return 2;
         }
+        if (printWhite < 20 || printWhite > 255 || printBlack < 0 || printBlack > printWhite - 20) {
+            System.err.println("--print-white/--print-black 需满足 20 ≤ 白点 ≤ 255、0 ≤ 黑点 ≤ 白点-20: "
+                    + printWhite + "/" + printBlack);
+            return 2;
+        }
         if (!"png".equalsIgnoreCase(format) && !"jpg".equalsIgnoreCase(format)
                 && !"jpeg".equalsIgnoreCase(format)) {
             System.err.println("--format 只接受 png/jpg/jpeg");
@@ -247,7 +258,7 @@ public class Main implements Callable<Integer> {
         wantTransform = transform != null ? transform : (layoutMode || printMode);
         writeMetrics = metrics;
         options = new Pipeline.Options(!noDeskew, maxAngle, doCrop, !noClean, despeckle,
-                sharpenAmount, preset, perspective, printMode);
+                sharpenAmount, preset, perspective, printMode, printWhite, printBlack);
 
         metricsFile = output.resolve("metrics.csv");
         if (writeMetrics && !Files.exists(metricsFile)) {

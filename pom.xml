@@ -6,7 +6,7 @@
 
     <groupId>io.github.IronPlumeInk</groupId>
     <artifactId>pagedesk</artifactId>
-    <version>1.10.0</version>
+    <version>1.11.0</version>
     <name>PageDesk</name>
     <description>扫描件页面扶正与清理：PDF/图片/漫画包 -> OCR 友好的灰度页图</description>
 

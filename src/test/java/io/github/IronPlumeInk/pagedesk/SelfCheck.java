@@ -1035,6 +1035,9 @@ public final class SelfCheck {
         long inkAfter = regionCount(out.image(), 250, 300, 1250, 1300, 128, true);
         // 照片块：内部一个像素都不该动
         double photoDiff = regionMeanDiff(dirty, out.image(), 1450, 2700, 2050, 3050);
+        // 紧贴照片的纸必须纯白（掩膜按 32px 图块取整会在这儿留一道灰框），照片本身不许被啃掉
+        int nearPhotoMin = regionMin(out.image(), 1281, 2700, 1300, 3000);
+        double photoFull = regionMeanDiff(dirty, out.image(), 1300, 2560, 2180, 3150);
         boolean dustGone = true;
         for (int i = 0; i < dust.length; i += 2) {
             int v = out.image().data[dust[i + 1] * W + dust[i]] & 0xFF;
@@ -1043,10 +1046,23 @@ public final class SelfCheck {
         boolean pass = out.cleaned() && "print".equals(out.presetUsed())
                 && paperMin == 255 && ghostAfter >= 250 && inkMin <= 5
                 && inkAfter >= inkBefore * 0.5 && inkAfter <= inkBefore * 2
-                && mid > 0 && photoDiff <= 8 && dustGone;
-        System.out.printf("%-14s : 纸面 %d  透印 %d->%d  正文最暗 %d  墨量 %d/%d  边缘灰阶 %d  照片改动 %.1f  灰尘=%s -> %s%n",
+                && mid > 0 && photoDiff <= 8 && dustGone
+                && nearPhotoMin == 255 && photoFull <= 2;
+        System.out.printf("%-14s : 纸面 %d  透印 %d->%d  正文最暗 %d  墨量 %d/%d  边缘灰阶 %d  照片 %.1f/贴边纸 %d  灰尘=%s -> %s%n",
                 "印刷还原", paperMin, ghostBefore, ghostAfter, inkMin, inkAfter, inkBefore,
-                mid, photoDiff, dustGone ? "清" : "留", pass ? "PASS" : "FAIL");
+                mid, photoFull, nearPhotoMin, dustGone ? "清" : "留", pass ? "PASS" : "FAIL");
+
+        // 白点可调：调高到 235，淡透印会重新露出来（纸面仍纯白）——证明阈值真的是个旋钮，
+// 也说明"想把极淡的东西留住"要付纸面不那么干净的代价
+        GrayImage looseWork = new GrayImage(dirty.width, dirty.height, dirty.data.clone());
+        Pipeline.Outcome loose = Pipeline.process(looseWork,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, true, 235, 85));
+        int looseGhost = regionMin(loose.image(), 300, 2560, 900, 3100);
+        int loosePaper = regionMin(loose.image(), 300, 3200, 1200, 3290);
+        boolean knobPass = loose.cleaned() && loosePaper == 255
+                && looseGhost < ghostAfter && looseGhost >= 200;
+        System.out.printf("%-14s : 白点 235 透印 %d（默认 210 时 %d） 纸面 %d -> %s%n",
+                "印刷还原(白点)", looseGhost, ghostAfter, loosePaper, knobPass ? "PASS" : "FAIL");
 
         // --no-clean 时 print 档也只是纠斜，不该碰像素
         GrayImage offWork = new GrayImage(dirty.width, dirty.height, dirty.data.clone());
@@ -1056,7 +1072,7 @@ public final class SelfCheck {
         boolean offPass = !off.cleaned() && offDiff == 0.0;
         System.out.printf("%-14s : 压平=%s  全页改动 %.2f 灰度 -> %s%n",
                 "印刷还原(关)", off.cleaned(), offDiff, offPass ? "PASS" : "FAIL");
-        return pass && offPass;
+        return pass && knobPass && offPass;
     }
 
     /** 区域内小于（或大于等于）阈值的像素个数，用于数墨量。 */

@@ -11,7 +11,15 @@ public final class Pipeline {
 
     public record Options(boolean deskew, double maxAngle, boolean crop, boolean clean,
                           boolean despeckle, double sharpen, String preset, boolean perspective,
-                          boolean print) {
+                          boolean print, int printWhite, int printBlack) {
+
+        /** 不带印刷还原阈值的构造：用默认白点/黑点。 */
+        public Options(boolean deskew, double maxAngle, boolean crop, boolean clean,
+                       boolean despeckle, double sharpen, String preset, boolean perspective,
+                       boolean print) {
+            this(deskew, maxAngle, crop, clean, despeckle, sharpen, preset, perspective,
+                    print, PrintCleaner.DEFAULT_WHITE, PrintCleaner.DEFAULT_BLACK);
+        }
     }
 
     public record Outcome(GrayImage image, double angle, double confidence, boolean rotated,
@@ -107,7 +115,7 @@ public final class Pipeline {
         if (o.clean()) {
             double photoRatio = stats.photoRatio();
             if (o.print()) {
-                cleaned = PrintCleaner.clean(img);
+                cleaned = PrintCleaner.clean(img, o.printWhite(), o.printBlack());
                 if (cleaned) presetUsed = "print";
                 note.append(cleaned ? "印刷还原(纸底纯白) " : "印刷还原跳过(整页是图或偏暗) ");
             } else {
