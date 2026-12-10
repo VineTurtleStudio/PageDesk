@@ -1064,6 +1064,22 @@ public final class SelfCheck {
         System.out.printf("%-14s : 白点 235 透印 %d（默认 210 时 %d） 纸面 %d -> %s%n",
                 "印刷还原(白点)", looseGhost, ghostAfter, loosePaper, knobPass ? "PASS" : "FAIL");
 
+        // 5) 图块贴到页面右下角：图块数按 ceil 算，矩形会超出图像 31px，
+//    收边时按越界坐标取像素曾经直接数组越界崩掉（Index out of bounds）
+        GrayImage edge = syntheticPage(6, 6, new int[]{1900, 3200, W - 1, H - 1});
+        GrayImage edgeWork = new GrayImage(edge.width, edge.height, edge.data.clone());
+        Pipeline.Outcome edgeOut;
+        try {
+            edgeOut = Pipeline.process(edgeWork,
+                    new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, true));
+        } catch (RuntimeException e) {
+            System.out.printf("%-14s : 抛异常 %s -> FAIL%n", "贴边图块", e.getMessage());
+            return false;
+        }
+        boolean edgePass = edgeOut.image() != null;
+        System.out.printf("%-14s : 图块贴右下角 压平=%s -> %s%n",
+                "贴边图块", edgeOut.cleaned(), edgePass ? "PASS" : "FAIL");
+
         // --no-clean 时 print 档也只是纠斜，不该碰像素
         GrayImage offWork = new GrayImage(dirty.width, dirty.height, dirty.data.clone());
         Pipeline.Outcome off = Pipeline.process(offWork,
@@ -1072,7 +1088,7 @@ public final class SelfCheck {
         boolean offPass = !off.cleaned() && offDiff == 0.0;
         System.out.printf("%-14s : 压平=%s  全页改动 %.2f 灰度 -> %s%n",
                 "印刷还原(关)", off.cleaned(), offDiff, offPass ? "PASS" : "FAIL");
-        return pass && knobPass && offPass;
+        return pass && knobPass && edgePass && offPass;
     }
 
     /** 区域内小于（或大于等于）阈值的像素个数，用于数墨量。 */

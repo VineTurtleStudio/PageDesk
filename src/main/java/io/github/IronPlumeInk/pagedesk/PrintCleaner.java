@@ -34,32 +34,43 @@ public final class PrintCleaner {
     private static final int FIELD_DIVISOR = 24;
 
     /**
+     * 还原结果：是否做了，以及被当成图块保护下来的页面占比。
+     * 保护占比高说明这页有大块暗区（装订阴影、整版插图），那一条不会被刷白——要在控制台讲出来。
+     */
+    public record Report(boolean cleaned, double protectedRatio) {
+    }
+
+    /**
      * @return 是否真的还原了（整页偏暗、或整页以图为主时返回 false，由调用方按"跳过"处理）
      */
     public static boolean clean(GrayImage img) {
         return clean(img, DEFAULT_WHITE, DEFAULT_BLACK);
     }
 
+    public static boolean clean(GrayImage img, int white, int black) {
+        return restore(img, white, black).cleaned();
+    }
+
     /**
      * @param white 归一化亮度 ≥ 此值判纸（0~255）。调高会把浅灰也留在图上（淡笔画保住，纸不那么纯白）；
      *              调低纸更干净，但很淡的墨会一起消失。
      * @param black 归一化亮度 ≤ 此值判墨（0~255）。
-     * @return 是否真的还原了（整页偏暗、或整页以图为主时返回 false，由调用方按"跳过"处理）
      */
-    public static boolean clean(GrayImage img, int white, int black) {
-        if (white < 20 || white > 255 || black < 0 || black > white - 20) return false;
+    public static Report restore(GrayImage img, int white, int black) {
+        Report skipped = new Report(false, 0);
+        if (white < 20 || white > 255 || black < 0 || black > white - 20) return skipped;
         int w = img.width;
         int h = img.height;
-        if (w < 64 || h < 64) return false;
+        if (w < 64 || h < 64) return skipped;
         int paperLvl = PaperWhitener.paperLevel(img);
-        if (paperLvl < 110) return false;  // 整页不是"纸 + 墨"
+        if (paperLvl < 110) return skipped;  // 整页不是"纸 + 墨"
 
         GrayImage coarse = img.downscale(8);
-        if (coarse.width < 8 || coarse.height < 8) return false;
+        if (coarse.width < 8 || coarse.height < 8) return skipped;
 
         // 整页以图为主（漫画/画册/整版插图）不还原：曲线会把照片压成硬调
         PaperWhitener.Mask mask = PaperWhitener.analyze(img, Pipeline.MAX_PHOTO_RATIO_FOR_MIXED);
-        if (mask == null) return false;
+        if (mask == null) return skipped;
         PaperWhitener.RectAlpha alpha = new PaperWhitener.RectAlpha(mask);
         if (Boolean.getBoolean("pagedesk.debug.clean")) {
             System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d%n",
@@ -81,7 +92,7 @@ public final class PrintCleaner {
         });
 
         removeSpecks(img, mask);
-        return true;
+        return new Report(true, (double) mask.covered / (mask.cols * mask.rows));
     }
 
     /**

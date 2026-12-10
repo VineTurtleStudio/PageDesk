@@ -165,11 +165,12 @@ public final class PaperWhitener {
         // 图块矩形往外多包了最多 31px 的纸，按像素收回到真实照片边界
         int dense = 0;
         for (int i = 0; i < rects.length; i += 4) {
-            int x0 = rects[i];
-            int y0 = rects[i + 1];
-            int x1 = rects[i + 2];
-            int y1 = rects[i + 3];
-            if (x0 < 0) continue;            // boxes() 用 -1 占位表示这块已合并
+            // 图块是 ceil 出来的，最后一个图块的矩形边界会超出图像 31px，先夹回页内
+            int x0 = Math.max(0, rects[i]);
+            int y0 = Math.max(0, rects[i + 1]);
+            int x1 = Math.min(w, rects[i + 2]);
+            int y1 = Math.min(h, rects[i + 3]);
+            if (x0 < 0 || x1 - x0 < 8 || y1 - y0 < 8) continue;
             int[] r = shrinkToContent(img, ref, cols, x0, y0, x1, y1);
             rects[dense] = r[0];
             rects[dense + 1] = r[1];

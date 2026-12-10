@@ -115,9 +115,17 @@ public final class Pipeline {
         if (o.clean()) {
             double photoRatio = stats.photoRatio();
             if (o.print()) {
-                cleaned = PrintCleaner.clean(img, o.printWhite(), o.printBlack());
-                if (cleaned) presetUsed = "print";
-                note.append(cleaned ? "印刷还原(纸底纯白) " : "印刷还原跳过(整页是图或偏暗) ");
+                PrintCleaner.Report rep = PrintCleaner.restore(img, o.printWhite(), o.printBlack());
+                cleaned = rep.cleaned();
+                if (cleaned) {
+                    presetUsed = "print";
+                    // 保护占比高 = 这页有大块暗区（装订阴影/整版插图），那一条不会被刷白，讲清楚
+                    note.append(rep.protectedRatio() > 0.10
+                            ? String.format("印刷还原(保护图块 %.0f%%) ", rep.protectedRatio() * 100)
+                            : "印刷还原(纸底纯白) ");
+                } else {
+                    note.append("印刷还原跳过(整页是图或偏暗) ");
+                }
             } else {
                 // 门控看的是"用户显式指定的预置"，不是解析后的 preset：
                 // auto 会把照片块 >30% 的页解析成 photo，而那正是混排净化最该处理的一档。
