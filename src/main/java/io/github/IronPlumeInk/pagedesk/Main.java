@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.8.0",
+        version = "PageDesk 1.9.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -69,7 +69,7 @@ public class Main implements Callable<Integer> {
             description = "写 transform.jsonl（每页角度与画布尺寸，用于把 OCR 坐标映射回原页）")
     Boolean transform;
 
-    @Option(names = "--preset", description = "处理强度：auto / text / photo（默认 ${DEFAULT-VALUE}）")
+    @Option(names = "--preset", description = "处理强度：auto / text / photo（默认 ${DEFAULT-VALUE}）；photo=整页按图处理，不做图文混排的白底净化")
     String preset = "auto";
 
     @Option(names = {"-f", "--format"}, description = "输出格式：png / jpg（默认 ${DEFAULT-VALUE}）")

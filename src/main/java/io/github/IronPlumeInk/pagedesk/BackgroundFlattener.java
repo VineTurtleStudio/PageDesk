@@ -14,32 +14,53 @@ public final class BackgroundFlattener {
     private BackgroundFlattener() {
     }
 
+    /**
+     * 逐像素混合：拿到压平前的原值和压平后的值，返回该像素最终写回的值。
+     * 图文混排页用它把图块像素原样盖回来——不必再额外存一份整页副本。
+     */
+    @FunctionalInterface
+    public interface Blend {
+        int blend(int x, int y, int original, int flattened);
+    }
+
     /** @return 是否真的执行了压平（偏暗页/均匀页会被跳过） */
     public static boolean flatten(GrayImage img) {
+        return flatten(img, false, null);
+    }
+
+    /**
+     * @param force true 时跳过"整页偏暗 / 几乎均匀 / 中间调为主"的三道否决。
+     *              图文混排页要压纸底但保住照片，由 {@link PaperWhitener} 用区块掩膜调这个版本。
+     * @param blend 非空时像素值交给它决定（原值/压平值都由它拿），否则直接写压平值。
+     * @return 是否真的执行了压平
+     */
+    public static boolean flatten(GrayImage img, boolean force, Blend blend) {
         GrayImage coarse = img.downscale(8);
         if (coarse.width < 8 || coarse.height < 8) return false;
 
         long sum = 0;
         for (byte b : coarse.data) sum += b & 0xFF;
         double mean = (double) sum / coarse.data.length;
-        // 整页偏暗说明是照片或黑底扫描，压平会把画面毁掉
-        if (mean < 120) return false;
-
         double var = 0;
         for (byte b : coarse.data) {
             double d = (b & 0xFF) - mean;
             var += d * d;
         }
         double std = Math.sqrt(var / coarse.data.length);
-        // 背景本来就均匀，没必要动
-        if (std < 4) return false;
 
-        // 中位数远低于高分位，说明整页以中间调为主（整版插图/封面），不是"纸+墨"结构
-        int[] hist = new int[256];
-        for (byte b : coarse.data) hist[b & 0xFF]++;
-        int median = percentile(hist, coarse.data.length, 0.50);
-        int p90 = percentile(hist, coarse.data.length, 0.90);
-        if (p90 - median > 40) return false;
+        if (!force) {
+            // 整页偏暗说明是照片或黑底扫描，压平会把画面毁掉
+            if (mean < 120) return false;
+            // 背景本来就均匀，没必要动
+            if (std < 4) return false;
+            // 中位数远低于高分位，说明整页以中间调为主（整版插图/封面），不是"纸+墨"结构
+            int[] hist = new int[256];
+            for (byte b : coarse.data) hist[b & 0xFF]++;
+            int median = percentile(hist, coarse.data.length, 0.50);
+            int p90 = percentile(hist, coarse.data.length, 0.90);
+            if (p90 - median > 40) return false;
+        }
+        if (mean < 40) return false;
 
         int radius = Math.max(1, coarse.width / 40);
         int cw = coarse.width;
@@ -82,7 +103,9 @@ public final class BackgroundFlattener {
                 // 那样 OCR 反而漏字，宁可留一点灰底。
                 int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
                 int v = img.data[rowOff + x] & 0xFF;
-                img.data[rowOff + x] = (byte) GrayImage.clamp((v * gain + 128) >> 8);
+                int flat = GrayImage.clamp((v * gain + 128) >> 8);
+                if (blend != null) flat = GrayImage.clamp(blend.blend(x, y, v, flat));
+                img.data[rowOff + x] = (byte) flat;
             }
         }
         return true;

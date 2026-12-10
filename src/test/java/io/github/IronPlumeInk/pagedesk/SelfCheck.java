@@ -72,6 +72,7 @@ public final class SelfCheck {
         ok &= checkTextLayer();
         ok &= checkLayout();
         ok &= checkPerspective();
+        ok &= checkMixedClean();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -753,6 +754,12 @@ public final class SelfCheck {
     }
 
     private static GrayImage syntheticPage(int noiseAmp, int lineCount, boolean withPhoto) {
+        return syntheticPage(noiseAmp, lineCount,
+                withPhoto ? new int[]{1300, 2560, 2180, 3150} : null);
+    }
+
+    /** @param photo 照片块 x0,y0,x1,y1；null 表示不放照片。 */
+    private static GrayImage syntheticPage(int noiseAmp, int lineCount, int[] photo) {
         BufferedImage rgb = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = rgb.createGraphics();
         g.setColor(new Color(238, 238, 236));
@@ -782,12 +789,15 @@ public final class SelfCheck {
         g.setFont(new Font("Microsoft YaHei", Font.BOLD, 42));
         g.drawString("计算机网络  第 8 版", 250, 200);
 
-        if (withPhoto) {
+        if (photo != null) {
             Random rnd = new Random(7);
-            int photoTop = 2560;
-            for (int yy = photoTop; yy < Math.min(H, photoTop + 590); yy++) {
-                for (int xx = 1300; xx < 2180; xx++) {
-                    int v = 70 + (int) (90.0 * (xx - 1300) / 880) + rnd.nextInt(24);
+            int px0 = photo[0];
+            int py0 = photo[1];
+            int px1 = photo[2];
+            int py1 = photo[3];
+            for (int yy = py0; yy < Math.min(H, py1); yy++) {
+                for (int xx = px0; xx < Math.min(W, px1); xx++) {
+                    int v = 70 + (int) (90.0 * (xx - px0) / (px1 - px0)) + rnd.nextInt(24);
                     rgb.setRGB(xx, yy, new Color(v, v + 4, v + 10).getRGB());
                 }
             }
@@ -904,5 +914,109 @@ public final class SelfCheck {
             }
         }
         return in;
+    }
+    /**
+     * 图文混排页的白底净化：纸底要压白，照片块要原样保住，正文墨色不能被洗掉。
+     * 四条断言分别守：小图的正常路径、30%~55% 这一档（auto 会把它解析成 photo）、
+     * 超过 55% 的整版插图不被误压、--no-clean 时像素一个都不动。
+     */
+    private static boolean checkMixedClean() throws IOException {
+        boolean ok = true;
+
+        // 1) 一段文字 + 一张小图（占比约 6%）：默认档
+        GrayImage page = syntheticPage(6, 34, true);
+        ImageIO.write(page.toBufferedImage(), "png",
+                Path.of("build/selfcheck/9_mixed.png").toFile());
+        GrayImage work = new GrayImage(page.width, page.height, page.data.clone());
+        Pipeline.Outcome out = Pipeline.process(work,
+                new Pipeline.Options(false, 10, false, true, false, 0, "text", false));
+        ImageIO.write(out.image().toBufferedImage(), "png",
+                Path.of("build/selfcheck/9_mixed_clean.png").toFile());
+        double before = regionMean(page, 320, 900, 640, 1400);
+        double after = regionMean(out.image(), 320, 900, 640, 1400);
+        double photoDiff = regionMeanDiff(page, out.image(), 1420, 2650, 2100, 3100);
+        int inkMin = regionMin(out.image(), 250, 150, 1250, 1700);
+        boolean pass = out.cleaned() && after >= before + 10 && photoDiff <= 8 && inkMin <= 90;
+        System.out.printf("%-12s : 纸底 %.0f -> %.0f  照片块改动 %.1f 灰度  正文最暗 %d  压平=%s -> %s%n",
+                "混排页净化", before, after, photoDiff, inkMin, out.cleaned(), pass ? "PASS" : "FAIL");
+        ok &= pass;
+
+        // 2) 通栏半页插图（占比约 35%）：auto 预设会把它解析成 photo，
+        //    但混排净化正是为这一档做的，不能因为解析结果被跳过
+        GrayImage wide = syntheticPage(6, 18, new int[]{280, 1750, 2200, 3350});
+        ImageIO.write(wide.toBufferedImage(), "png",
+                Path.of("build/selfcheck/9_mixed_wide.png").toFile());
+        GrayImage wideWork = new GrayImage(wide.width, wide.height, wide.data.clone());
+        Pipeline.Outcome wideOut = Pipeline.process(wideWork,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false));
+        ImageIO.write(wideOut.image().toBufferedImage(), "png",
+                Path.of("build/selfcheck/9_mixed_wide_clean.png").toFile());
+        double wideBefore = regionMean(wide, 320, 900, 640, 1400);
+        double wideAfter = regionMean(wideOut.image(), 320, 900, 640, 1400);
+        double widePhoto = regionMeanDiff(wide, wideOut.image(), 400, 1900, 2100, 3200);
+        boolean widePass = wideOut.cleaned() && wideAfter >= wideBefore + 10 && widePhoto <= 8
+                && wideOut.note().contains("保护图块");
+        System.out.printf("%-12s : 预设=%s 纸底 %.0f -> %.0f  照片块改动 %.1f 灰度  备注 %s -> %s%n",
+                "混排页净化(auto)", wideOut.presetUsed(), wideBefore, wideAfter, widePhoto,
+                wideOut.note().isEmpty() ? "-" : wideOut.note(), widePass ? "PASS" : "FAIL");
+        ok &= widePass;
+
+        // 3) 整版插图（占比约 74%，主体就是图）：不该压平，像素一个都别动
+        GrayImage bleed = syntheticPage(6, 6, new int[]{180, 240, 2300, 3280});
+        GrayImage bleedWork = new GrayImage(bleed.width, bleed.height, bleed.data.clone());
+        Pipeline.Outcome bleedOut = Pipeline.process(bleedWork,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false));
+        double bleedDiff = regionMeanDiff(bleed, bleedOut.image(), 0, 0, bleed.width, bleed.height);
+        boolean bleedPass = !bleedOut.cleaned() && bleedDiff == 0.0;
+        System.out.printf("%-12s : 压平=%s  全页改动 %.2f 灰度  备注 %s -> %s%n",
+                "整版插图保护", bleedOut.cleaned(), bleedDiff,
+                bleedOut.note().isEmpty() ? "-" : bleedOut.note(), bleedPass ? "PASS" : "FAIL");
+        ok &= bleedPass;
+
+        // 4) --no-clean：开关关掉就完全不动
+        GrayImage off = syntheticPage(6, 34, true);
+        GrayImage offWork = new GrayImage(off.width, off.height, off.data.clone());
+        Pipeline.Outcome offOut = Pipeline.process(offWork,
+                new Pipeline.Options(false, 10, false, false, false, 0, "text", false));
+        double offDiff = regionMeanDiff(off, offOut.image(), 0, 0, off.width, off.height);
+        boolean offPass = !offOut.cleaned() && offDiff == 0.0;
+        System.out.printf("%-12s : 压平=%s  全页改动 %.2f 灰度 -> %s%n",
+                "不净化开关", offOut.cleaned(), offDiff, offPass ? "PASS" : "FAIL");
+        return ok && offPass;
+    }
+
+    private static int regionMin(GrayImage img, int x0, int y0, int x1, int y1) {
+        int min = 255;
+        for (int y = Math.max(0, y0); y < Math.min(img.height, y1); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(img.width, x1); x++) {
+                int v = img.data[y * img.width + x] & 0xFF;
+                if (v < min) min = v;
+            }
+        }
+        return min;
+    }
+
+    private static double regionMean(GrayImage img, int x0, int y0, int x1, int y1) {
+        long sum = 0;
+        int n = 0;
+        for (int y = Math.max(0, y0); y < Math.min(img.height, y1); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(img.width, x1); x++) {
+                sum += img.data[y * img.width + x] & 0xFF;
+                n++;
+            }
+        }
+        return n == 0 ? 0 : (double) sum / n;
+    }
+
+    private static double regionMeanDiff(GrayImage a, GrayImage b, int x0, int y0, int x1, int y1) {
+        long sum = 0;
+        int n = 0;
+        for (int y = Math.max(0, y0); y < Math.min(b.height, y1); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(b.width, x1); x++) {
+                sum += Math.abs((a.data[y * a.width + x] & 0xFF) - (b.data[y * b.width + x] & 0xFF));
+                n++;
+            }
+        }
+        return n == 0 ? 0 : (double) sum / n;
     }
 }

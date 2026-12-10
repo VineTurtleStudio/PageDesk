@@ -22,10 +22,16 @@ public final class Pipeline {
 
     public static final double MIN_ROTATE_ANGLE = 0.15;
     /**
-     * 含照片页的压平上限。除法压平会把渐变插图当脏底除掉且不可恢复，
-     * 所以整页只要照片块占比超过 3% 就跳过压平（只纠斜+裁边+轻度锐化）。
+     * 常规压平的上限。除法压平会把渐变插图当脏底除掉且不可恢复，
+     * 所以照片块占比超过 3% 的页不走整页压平，改交给 {@link PaperWhitener}
+     * 做"压白纸底、保住图块"的净化（见 {@link #MAX_PHOTO_RATIO_FOR_MIXED}）。
      */
     public static final double MAX_PHOTO_RATIO_FOR_CLEAN = 0.03;
+    /**
+     * 图文混排页的上限：照片占比在 3%~55% 之间时，走"涂白但保护图块"的净化；
+     * 超过 55% 说明这页主体就是图（漫画、画册、整版插图），压了反而伤图。
+     */
+    public static final double MAX_PHOTO_RATIO_FOR_MIXED = 0.55;
 
     public static Outcome process(GrayImage input, Options o) {
         GrayImage img = input;
@@ -94,12 +100,25 @@ public final class Pipeline {
         }
 
         boolean cleaned = false;
+        // 写进 metrics 与控制台的"预设"：净化成功的混排页单独记 mixed，
+        // 否则会出现"预设=photo"和"压平(保护图块 …)"同行的自相矛盾。
+        String presetUsed = preset;
         if (o.clean()) {
-            if (stats.photoRatio() > MAX_PHOTO_RATIO_FOR_CLEAN) {
-                note.append(String.format("含照片(%.0f%%),跳过压平 ", stats.photoRatio() * 100));
-            } else {
+            double photoRatio = stats.photoRatio();
+            // 门控看的是"用户显式指定的预置"，不是解析后的 preset：
+            // auto 会把照片块 >30% 的页解析成 photo，而那正是混排净化最该处理的一档。
+            boolean photoPreset = "photo".equals(o.preset());
+            if (photoRatio <= MAX_PHOTO_RATIO_FOR_CLEAN) {
                 cleaned = BackgroundFlattener.flatten(img);
                 if (!cleaned) note.append("压平跳过(偏暗或均匀页) ");
+            } else if (photoPreset || photoRatio > MAX_PHOTO_RATIO_FOR_MIXED) {
+                note.append(String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
+            } else {
+                cleaned = PaperWhitener.clean(img, MAX_PHOTO_RATIO_FOR_MIXED);
+                if (cleaned) presetUsed = "mixed";
+                note.append(cleaned
+                        ? String.format("压平(保护图块 %.0f%%) ", photoRatio * 100)
+                        : String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
             }
         }
 
@@ -111,7 +130,7 @@ public final class Pipeline {
         Enhancer.unsharp(img, 1.2, amount, 3);
 
         // box 始终是"纠斜后画布"坐标系里的版心；裁边时它同时也是裁切框
-        return new Outcome(img, angle, confidence, rotated, box, cropped, stats, preset, cleaned,
+        return new Outcome(img, angle, confidence, rotated, box, cropped, stats, presetUsed, cleaned,
                 note.toString().trim(), srcW, srcH, deskW, deskH, fillLevel, quad);
     }
 }
