@@ -23,14 +23,15 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.13.0",
+        version = "PageDesk 1.14.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
 public class Main implements Callable<Integer> {
 
     @Option(names = {"-i", "--input"},
-            description = "PDF / 图片 / 多页 TIFF / WebP / CBZ / CBR / CB7，或包含它们的目录")
+            description = "PDF / 图片 / 多页 TIFF / WebP / CBZ / CBR / CB7，或包含它们的目录",
+            converter = PathRepair.class)
     Path input;
 
     @Option(names = {"-o", "--output"}, description = "输出目录（默认 ./out）")

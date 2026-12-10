@@ -77,6 +77,7 @@ public final class SelfCheck {
         ok &= checkPrintShadow();
         ok &= checkStripBands();
         ok &= checkPrintBorder();
+        ok &= checkPathRepair();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -1216,6 +1217,34 @@ public final class SelfCheck {
         System.out.printf("%-14s : 左%d 右%d 上%d 下%d 内侧%d  照片改动 %.1f -> %s%n",
                 "印刷还原(黑边)", left, right, top, bottom, innerTop, photoDiff,
                 pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /**
+     * 命令行路径容错：Windows 会把它认不出的字符（日文「・」这类）变成 {@code ?}，
+     * 后面的目录段和文件名都得靠"唯一匹配"捞回来。这里造一棵真实的目录树来试。
+     */
+    private static boolean checkPathRepair() throws IOException {
+        Path root = Path.of("build/selfcheck/pathrepair");
+        if (Files.exists(root)) {
+            try (var walk = Files.walk(root)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+            }
+        }
+        Path deep = Files.createDirectories(root.resolve("人体の全解剖図鑑").resolve("第01巻"));
+        Files.writeString(deep.resolve("a・b.txt"), "x");
+        // 另一个目录里放两个只差一个字符的兄弟文件，用来验证"多个匹配就不猜"
+        Path twin = Files.createDirectories(root.resolve("人体の全解剖図鑑").resolve("第02巻"));
+        Files.writeString(twin.resolve("a・c.txt"), "x");
+        Files.writeString(twin.resolve("a×c.txt"), "y");
+
+        Path hit = PathRepair.repair("build/selfcheck/pathrepair/人体?全解剖図鑑/第01巻/a?b.txt");
+        Path ambiguous = PathRepair.repair("build/selfcheck/pathrepair/人体?全解剖図鑑/第02巻/a?c.txt");
+        Path none = PathRepair.repair("build/selfcheck/pathrepair/zzz?x/第01巻/a?b.txt");
+        boolean pass = hit != null && hit.equals(deep.resolve("a・b.txt"))
+                && ambiguous == null && none == null;
+        System.out.printf("%-14s : 唯一匹配=%s  多个同名不猜=%s  无匹配=%s -> %s%n",
+                "路径容错", hit != null, ambiguous == null, none == null, pass ? "PASS" : "FAIL");
         return pass;
     }
 
