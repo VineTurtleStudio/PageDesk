@@ -34,11 +34,13 @@ public final class PrintCleaner {
     private static final int FIELD_DIVISOR = 24;
 
     /**
-     * 还原结果：是否做了，被当成图块保护下来的页面占比，以及被当作装订阴影抬回来的面积占比。
+     * 还原结果：是否做了，被当成图块保护下来的页面占比，被当作装订阴影抬回来的面积占比，
+     * 以及去掉的扫描仪黑边面积占比。
      * 保护占比高说明这页有大块暗区（整版插图），那一条不会被刷白；
      * 阴影占比高说明有大片纸被整体压暗，已经抬回纯白——两件事要在控制台分开讲。
      */
-    public record Report(boolean cleaned, double protectedRatio, double shadowRatio) {
+    public record Report(boolean cleaned, double protectedRatio, double shadowRatio,
+                         double borderRatio) {
     }
 
     /**
@@ -58,11 +60,23 @@ public final class PrintCleaner {
      * @param black 归一化亮度 ≤ 此值判墨（0~255）。
      */
     public static Report restore(GrayImage img, int white, int black) {
-        Report skipped = new Report(false, 0, 0);
+        Report skipped = new Report(false, 0, 0, 0);
         if (white < 20 || white > 255 || black < 0 || black > white - 20) return skipped;
         int w = img.width;
         int h = img.height;
         if (w < 64 || h < 64) return skipped;
+
+        // 纸底和纸底场都必须在动像素之前算：黑边、装订阴影刷白之后，
+        // 那一片 255 会把旁边正常纸的纸底一起带高，边缘留一圈灰（实测约 190px 宽的淡灰框）。
+        GrayImage coarse = img.downscale(8);
+        GrayImage field = BackgroundFlattener.paperField(coarse, FIELD_DIVISOR);
+
+        // 扫描仪黑边先去掉：它又暗又平，会被图块掩膜当"深色插图"整块保护下来，
+        // 后面所有步骤都清不掉。填成纯白之后再去算掩膜。
+        int[] border = EdgeBorder.detect(img);
+        EdgeBorder.clear(img, border);
+        double borderRatio = EdgeBorder.ratio(img, border);
+
         int paperLvl = PaperWhitener.paperLevel(img);
         if (paperLvl < 110) return skipped;  // 整页不是"纸 + 墨"
 
@@ -82,13 +96,10 @@ public final class PrintCleaner {
         }
         PaperWhitener.RectAlpha alpha = new PaperWhitener.RectAlpha(mask);
         if (Boolean.getBoolean("pagedesk.debug.clean")) {
-            System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d 阴影带=%d/%.1f%%%n",
-                    paperLvl, white, black, mask.rectCount, bands.length, shadow * 100);
+            System.out.printf("[print] 纸底=%d 白点=%d 黑点=%d 保护矩形=%d 阴影带=%d/%.1f%% 黑边=%d/%d/%d/%d%n",
+                    paperLvl, white, black, mask.rectCount, bands.length, shadow * 100,
+                    border[0], border[1], border[2], border[3]);
         }
-
-        // 纸底必须在动像素之前算：刷白的暗带会把旁边正常纸的纸底一起带高、边缘留一圈灰。
-        GrayImage coarse = img.downscale(8);
-        GrayImage field = BackgroundFlattener.paperField(coarse, FIELD_DIVISOR);
 
         // 暗带里的纸直接判白：用**原图**的当地纸色判，判据是"≥0.8×当地纸色"，
         // 笔画远在这条线以下，不动。
@@ -108,7 +119,7 @@ public final class PrintCleaner {
         });
 
         removeSpecks(img, mask);
-        return new Report(true, (double) mask.covered / (mask.cols * mask.rows), shadow);
+        return new Report(true, (double) mask.covered / (mask.cols * mask.rows), shadow, borderRatio);
     }
 
     /**

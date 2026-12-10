@@ -76,6 +76,7 @@ public final class SelfCheck {
         ok &= checkPrintRestore();
         ok &= checkPrintShadow();
         ok &= checkStripBands();
+        ok &= checkPrintBorder();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -1173,6 +1174,47 @@ public final class SelfCheck {
         boolean pass = fogDropped && contentKept && fogTileFreed && contentTileHeld;
         System.out.printf("%-14s : 雾状矩形摘除=%s  内容矩形保留=%s  图块位=%s/%s -> %s%n",
                 "阴影带掩膜", fogDropped, contentKept, fogTileFreed, contentTileHeld,
+                pass ? "PASS" : "FAIL");
+        return pass;
+    }
+
+    /**
+     * 扫描仪黑边：四边各贴一条纯黑细带，print 档要把它们清成纯白，
+     * 同时不能碰纸、字和照片。出血图那一页在 checkPrintRestore 里已经断言零改动，
+     * 正好是这条路径的反例。
+     */
+    private static boolean checkPrintBorder() throws IOException {
+        GrayImage page = syntheticPage(6, 26, true);
+        int[] edge = {8, 6, 12, 5};
+        for (int y = 0; y < H; y++) {
+            int row = y * W;
+            for (int x = 0; x < W; x++) {
+                if (x < edge[0] || x >= W - edge[1] || y < edge[2] || y >= H - edge[3]) {
+                    page.data[row + x] = (byte) 28;
+                }
+            }
+        }
+        ImageIO.write(page.toBufferedImage(), "png",
+                Path.of("build/selfcheck/12_border_dirty.png").toFile());
+
+        GrayImage work = new GrayImage(page.width, page.height, page.data.clone());
+        Pipeline.Outcome out = Pipeline.process(work,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, true));
+        ImageIO.write(out.image().toBufferedImage(), "png",
+                Path.of("build/selfcheck/12_border_clean.png").toFile());
+
+        int left = regionMin(out.image(), 0, 0, edge[0], H);
+        int right = regionMin(out.image(), W - edge[1], 0, W, H);
+        int top = regionMin(out.image(), 0, 0, W, edge[2]);
+        int bottom = regionMin(out.image(), 0, H - edge[3], W, H);
+        // 黑边内侧那一圈必须也是纯白：填白之后才求纸底场的话，白色会把纸底带高，
+        // 沿四边留一圈约 190px 宽的淡灰框（实测 187~250），比黑边还像扫描件。
+        int innerTop = regionMin(out.image(), 1400, edge[2], 2400, 600);
+        double photoDiff = regionMeanDiff(page, out.image(), 1450, 2700, 2050, 3050);
+        boolean pass = out.cleaned() && left >= 250 && right >= 250 && top >= 250 && bottom >= 250
+                && innerTop == 255 && photoDiff <= 8;
+        System.out.printf("%-14s : 左%d 右%d 上%d 下%d 内侧%d  照片改动 %.1f -> %s%n",
+                "印刷还原(黑边)", left, right, top, bottom, innerTop, photoDiff,
                 pass ? "PASS" : "FAIL");
         return pass;
     }

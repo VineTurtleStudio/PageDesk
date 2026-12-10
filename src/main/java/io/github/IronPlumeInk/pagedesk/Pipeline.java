@@ -127,6 +127,9 @@ public final class Pipeline {
                     if (rep.shadowRatio() > 0.005) {
                         note.append(String.format("阴影还原 %.0f%% ", rep.shadowRatio() * 100));
                     }
+                    if (rep.borderRatio() > 0.0005) {
+                        note.append(String.format("去黑边 %.1f%% ", rep.borderRatio() * 100));
+                    }
                 } else {
                     note.append("印刷还原跳过(整页是图或偏暗) ");
                 }
