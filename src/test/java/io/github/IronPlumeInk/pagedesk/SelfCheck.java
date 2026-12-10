@@ -38,7 +38,7 @@ public final class SelfCheck {
         GrayImage corrected = Rotator.rotate(skewed, est.angleDeg());
         SkewEstimator.Result residual = SkewEstimator.estimate(corrected, 5);
 
-        Pipeline.Options options = new Pipeline.Options(true, 10, true, true, true, 0.5, "auto", false);
+        Pipeline.Options options = new Pipeline.Options(true, 10, true, true, true, 0.5, "auto", false, false);
         Pipeline.Outcome outcome = Pipeline.process(skewed, options);
         ImageIO.write(outcome.image().toBufferedImage(), "png", dir.resolve("3_after.png").toFile());
 
@@ -73,6 +73,7 @@ public final class SelfCheck {
         ok &= checkLayout();
         ok &= checkPerspective();
         ok &= checkMixedClean();
+        ok &= checkPrintRestore();
 
         System.out.println(ok ? "SELF-CHECK PASS" : "SELF-CHECK FAIL");
         if (!ok) System.exit(1);
@@ -117,7 +118,7 @@ public final class SelfCheck {
             System.out.printf("%-12s : 倾斜页里找不到黑块 -> FAIL%n", crop ? "坐标往返(裁边)" : "坐标往返(原尺寸)");
             return false;
         }
-        Pipeline.Options o = new Pipeline.Options(true, 10, crop, false, false, 0, "auto", false);
+        Pipeline.Options o = new Pipeline.Options(true, 10, crop, false, false, 0, "auto", false, false);
         Pipeline.Outcome out = Pipeline.process(skewed, o);
         int[] blob = darkBlob(out.image(), 70, 100);
         if (blob == null) {
@@ -149,7 +150,7 @@ public final class SelfCheck {
     /** 版心应当框住内容，又不该等于整页（否则等于没检测）。 */
     private static boolean checkContentBox() {
         GrayImage page = syntheticPage(6, 34, false);
-        Pipeline.Options o = new Pipeline.Options(false, 10, false, false, false, 0, "auto", false);
+        Pipeline.Options o = new Pipeline.Options(false, 10, false, false, false, 0, "auto", false, false);
         Pipeline.Outcome out = Pipeline.process(page, o);
         BorderCropper.Box box = out.box();
         boolean pass = box != null
@@ -929,7 +930,7 @@ public final class SelfCheck {
                 Path.of("build/selfcheck/9_mixed.png").toFile());
         GrayImage work = new GrayImage(page.width, page.height, page.data.clone());
         Pipeline.Outcome out = Pipeline.process(work,
-                new Pipeline.Options(false, 10, false, true, false, 0, "text", false));
+                new Pipeline.Options(false, 10, false, true, false, 0, "text", false, false));
         ImageIO.write(out.image().toBufferedImage(), "png",
                 Path.of("build/selfcheck/9_mixed_clean.png").toFile());
         double before = regionMean(page, 320, 900, 640, 1400);
@@ -948,7 +949,7 @@ public final class SelfCheck {
                 Path.of("build/selfcheck/9_mixed_wide.png").toFile());
         GrayImage wideWork = new GrayImage(wide.width, wide.height, wide.data.clone());
         Pipeline.Outcome wideOut = Pipeline.process(wideWork,
-                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false));
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, false));
         ImageIO.write(wideOut.image().toBufferedImage(), "png",
                 Path.of("build/selfcheck/9_mixed_wide_clean.png").toFile());
         double wideBefore = regionMean(wide, 320, 900, 640, 1400);
@@ -965,7 +966,7 @@ public final class SelfCheck {
         GrayImage bleed = syntheticPage(6, 6, new int[]{180, 240, 2300, 3280});
         GrayImage bleedWork = new GrayImage(bleed.width, bleed.height, bleed.data.clone());
         Pipeline.Outcome bleedOut = Pipeline.process(bleedWork,
-                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false));
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, false));
         double bleedDiff = regionMeanDiff(bleed, bleedOut.image(), 0, 0, bleed.width, bleed.height);
         boolean bleedPass = !bleedOut.cleaned() && bleedDiff == 0.0;
         System.out.printf("%-12s : 压平=%s  全页改动 %.2f 灰度  备注 %s -> %s%n",
@@ -977,12 +978,97 @@ public final class SelfCheck {
         GrayImage off = syntheticPage(6, 34, true);
         GrayImage offWork = new GrayImage(off.width, off.height, off.data.clone());
         Pipeline.Outcome offOut = Pipeline.process(offWork,
-                new Pipeline.Options(false, 10, false, false, false, 0, "text", false));
+                new Pipeline.Options(false, 10, false, false, false, 0, "text", false, false));
         double offDiff = regionMeanDiff(off, offOut.image(), 0, 0, off.width, off.height);
         boolean offPass = !offOut.cleaned() && offDiff == 0.0;
         System.out.printf("%-12s : 压平=%s  全页改动 %.2f 灰度 -> %s%n",
                 "不净化开关", offOut.cleaned(), offDiff, offPass ? "PASS" : "FAIL");
         return ok && offPass;
+    }
+
+    /**
+     * 印刷品还原（--profile print）：目标不是"干净"，是"看不出扫描过"。
+     * 合成一张脏扫描页——照明梯度 + 装订阴影 + 噪点（由 syntheticPage 提供），
+     * 再补上背面透印和页边灰尘点，然后要求：
+     * 纸面纯 255、透印消失、正文核心到 0、灰尘点被剔掉、照片一个像素不动、
+     * 且边缘仍是连续灰阶（不许二值化，否则 300dpi 下笔画会有台阶）。
+     */
+    private static boolean checkPrintRestore() throws IOException {
+        GrayImage dirty = syntheticPage(6, 26, true);
+        int[] dust = {300, 3390, 700, 3420, 1100, 3360, 520, 3440, 980, 3404};
+        // 背面透印：正文下方一段"隔着的字"，亮度约为当地纸面 88%（真实透印常见 0.85~0.93）
+        for (int y = 2540; y < 3100; y++) {
+            for (int x = 260; x < 1250; x++) {
+                int rel = (y - 2540) % 78;
+                if (rel >= 28) continue;
+                if ((x / 40) % 7 == 0) continue;   // 断字缝，透印不会是整条
+                int row = y * W + x;
+                dirty.data[row] = (byte) GrayImage.clamp((dirty.data[row] & 0xFF) * 88 / 100);
+            }
+        }
+        // 灰尘点：页脚空白处的孤立黑点（1~2px）
+        for (int i = 0; i < dust.length; i += 2) {
+            int px = dust[i];
+            int py = dust[i + 1];
+            dirty.data[py * W + px] = (byte) 35;
+            if (i % 4 == 0) dirty.data[py * W + px + 1] = (byte) 60;
+        }
+        ImageIO.write(dirty.toBufferedImage(), "png",
+                Path.of("build/selfcheck/10_print_dirty.png").toFile());
+
+        GrayImage work = new GrayImage(dirty.width, dirty.height, dirty.data.clone());
+        Pipeline.Outcome out = Pipeline.process(work,
+                new Pipeline.Options(false, 10, false, true, false, 0, "auto", false, true));
+        ImageIO.write(out.image().toBufferedImage(), "png",
+                Path.of("build/selfcheck/10_print_clean.png").toFile());
+
+        // 页边空白：应当整块纯白
+        int paperMin = regionMin(out.image(), 300, 3200, 1200, 3290);
+        // 透印区：处理前有淡字，处理后连最暗处都要逼近纯白
+        int ghostBefore = regionMin(dirty, 300, 2560, 900, 3100);
+        int ghostAfter = regionMin(out.image(), 300, 2560, 900, 3100);
+        // 正文：核心该到 0，边缘该留灰（不是二值化）
+        int inkMin = regionMin(out.image(), 250, 300, 1250, 1300);
+        long mid = regionCount(out.image(), 250, 300, 1250, 1300, 200, true)
+                - regionCount(out.image(), 250, 300, 1250, 1300, 20, true);
+        long inkBefore = regionCount(dirty, 250, 300, 1250, 1300, 128, true);
+        long inkAfter = regionCount(out.image(), 250, 300, 1250, 1300, 128, true);
+        // 照片块：内部一个像素都不该动
+        double photoDiff = regionMeanDiff(dirty, out.image(), 1450, 2700, 2050, 3050);
+        boolean dustGone = true;
+        for (int i = 0; i < dust.length; i += 2) {
+            int v = out.image().data[dust[i + 1] * W + dust[i]] & 0xFF;
+            if (v < 250) dustGone = false;
+        }
+        boolean pass = out.cleaned() && "print".equals(out.presetUsed())
+                && paperMin == 255 && ghostAfter >= 250 && inkMin <= 5
+                && inkAfter >= inkBefore * 0.5 && inkAfter <= inkBefore * 2
+                && mid > 0 && photoDiff <= 8 && dustGone;
+        System.out.printf("%-14s : 纸面 %d  透印 %d->%d  正文最暗 %d  墨量 %d/%d  边缘灰阶 %d  照片改动 %.1f  灰尘=%s -> %s%n",
+                "印刷还原", paperMin, ghostBefore, ghostAfter, inkMin, inkAfter, inkBefore,
+                mid, photoDiff, dustGone ? "清" : "留", pass ? "PASS" : "FAIL");
+
+        // --no-clean 时 print 档也只是纠斜，不该碰像素
+        GrayImage offWork = new GrayImage(dirty.width, dirty.height, dirty.data.clone());
+        Pipeline.Outcome off = Pipeline.process(offWork,
+                new Pipeline.Options(false, 10, false, false, false, 0, "auto", false, true));
+        double offDiff = regionMeanDiff(dirty, off.image(), 0, 0, W, H);
+        boolean offPass = !off.cleaned() && offDiff == 0.0;
+        System.out.printf("%-14s : 压平=%s  全页改动 %.2f 灰度 -> %s%n",
+                "印刷还原(关)", off.cleaned(), offDiff, offPass ? "PASS" : "FAIL");
+        return pass && offPass;
+    }
+
+    /** 区域内小于（或大于等于）阈值的像素个数，用于数墨量。 */
+    private static long regionCount(GrayImage img, int x0, int y0, int x1, int y1, int t, boolean below) {
+        long n = 0;
+        for (int y = Math.max(0, y0); y < Math.min(img.height, y1); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(img.width, x1); x++) {
+                int v = img.data[y * img.width + x] & 0xFF;
+                if (below ? v < t : v >= t) n++;
+            }
+        }
+        return n;
     }
 
     private static int regionMin(GrayImage img, int x0, int y0, int x1, int y1) {

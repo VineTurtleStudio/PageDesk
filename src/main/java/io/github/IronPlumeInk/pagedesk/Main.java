@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
  * 用法示例：java -jar pagedesk.jar -i book.pdf -o out --dpi 300
  */
 @Command(name = "pagedesk",
-        version = "PageDesk 1.9.0",
+        version = "PageDesk 1.10.0",
         mixinStandardHelpOptions = true,
         subcommands = MapCommand.class,
         description = "扫描页扶正：PDF/图片/多页 TIFF/CBZ/CBR/CB7 -> 纠斜、压平底色、保留版面的灰度页图，并输出坐标映射。")
@@ -42,7 +42,7 @@ public class Main implements Callable<Integer> {
     @Option(names = "--max-angle", description = "纠斜搜索范围 ±度（默认 ${DEFAULT-VALUE}）")
     double maxAngle = 10.0;
 
-    @Option(names = "--profile", description = "layout=保版面供 OCR（默认）/ scan=出干净图")
+    @Option(names = "--profile", description = "layout=保版面供 OCR（默认）/ scan=出干净图 / print=印刷还原（纸底纯白，看着像原生文档）")
     String profile = "layout";
 
     @Option(names = "--no-deskew", description = "关闭自动纠斜")
@@ -192,8 +192,9 @@ public class Main implements Callable<Integer> {
             System.err.println("--preset 只接受 auto/text/photo");
             return 2;
         }
-        if (!"layout".equalsIgnoreCase(profile) && !"scan".equalsIgnoreCase(profile)) {
-            System.err.println("--profile 只接受 layout/scan");
+        if (!"layout".equalsIgnoreCase(profile) && !"scan".equalsIgnoreCase(profile)
+                && !"print".equalsIgnoreCase(profile)) {
+            System.err.println("--profile 只接受 layout/scan/print");
             return 2;
         }
         if (!"png".equalsIgnoreCase(format) && !"jpg".equalsIgnoreCase(format)
@@ -237,13 +238,16 @@ public class Main implements Callable<Integer> {
         wantLayout = layoutOut || layoutOverlay;
         rtlOrder = "rtl".equals(orderMode);
 
-        boolean layoutMode = !"scan".equalsIgnoreCase(profile);
-        boolean doCrop = crop != null ? crop : !layoutMode;
-        double sharpenAmount = sharpen != null ? sharpen : (layoutMode ? 0.0 : 0.5);
-        wantTransform = transform != null ? transform : layoutMode;
+        // print 与 layout 一样不裁边、不锐化：还原的目标是"像原生文档"，
+        // 裁边会连页边距一起切走，锐化会在纯白/纯黑交界处留下光晕。
+        boolean printMode = "print".equalsIgnoreCase(profile);
+        boolean layoutMode = !printMode && !"scan".equalsIgnoreCase(profile);
+        boolean doCrop = crop != null ? crop : (!layoutMode && !printMode);
+        double sharpenAmount = sharpen != null ? sharpen : (layoutMode || printMode ? 0.0 : 0.5);
+        wantTransform = transform != null ? transform : (layoutMode || printMode);
         writeMetrics = metrics;
         options = new Pipeline.Options(!noDeskew, maxAngle, doCrop, !noClean, despeckle,
-                sharpenAmount, preset, perspective);
+                sharpenAmount, preset, perspective, printMode);
 
         metricsFile = output.resolve("metrics.csv");
         if (writeMetrics && !Files.exists(metricsFile)) {

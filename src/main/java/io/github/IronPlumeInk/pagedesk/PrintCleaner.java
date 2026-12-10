@@ -1,0 +1,136 @@
+package io.github.IronPlumeInk.pagedesk;
+
+import java.util.BitSet;
+
+/**
+ * 印刷品还原（{@code --profile print}）：让处理过的页面看起来像原生电子文档，而不是扫描件。
+ *
+ * 与 {@link BackgroundFlattener} 的区别只有一个字——彻底：
+ * 压平只是把纸底抬到接近白（留 1.6 倍增益上限，怕把淡墨一起抬没），
+ * 还原是把这一带的纸直接当 255，再把中间调按一条硬曲线拉开，于是
+ * <ul>
+ *   <li>纸面纹理、扫描噪点、装订阴影、背面透印全部落在白点上，变成纯白；</li>
+ *   <li>笔画落到黑点上，边缘仍是连续灰阶（不做二值化，300dpi 下不会出现台阶）；</li>
+ *   <li>孤立黑点（灰尘、墨渣）按连通块剔掉；</li>
+ *   <li>照片/插图沿用 {@link PaperWhitener} 的掩膜保护，不参与这条曲线。</li>
+ * </ul>
+ *
+ * 归一化用局部纸底而不是全页常数：左暗右亮的照明梯度下，全页常数会把左边压成黑、
+ * 右边刷成白。
+ */
+public final class PrintCleaner {
+
+    private PrintCleaner() {
+    }
+
+    /** 归一化后 ≥ 此值就当纸（纯白）。纸面不匀、噪点、透印都在这条线以上。 */
+    static final int WHITE = 210;
+    /** 归一化后 ≤ 此值就当墨（纯黑）。 */
+    static final int BLACK = 85;
+    /** 孤立黑点的面积上限（像素）与包围盒边长上限，超过就当笔画保留。 */
+    private static final int SPECK_AREA = 6;
+    private static final int SPECK_SIZE = 3;
+    /** 纸底估计的局部半径：粗网格宽度的 1/24（300dpi A4 约 100px），够跨过照明梯度。 */
+    private static final int FIELD_DIVISOR = 24;
+
+    /**
+     * @return 是否真的还原了（整页偏暗、或整页以图为主时返回 false，由调用方按"跳过"处理）
+     */
+    public static boolean clean(GrayImage img) {
+        int w = img.width;
+        int h = img.height;
+        if (w < 64 || h < 64) return false;
+        if (PaperWhitener.paperLevel(img) < 110) return false;  // 整页不是"纸 + 墨"
+
+        GrayImage coarse = img.downscale(8);
+        if (coarse.width < 8 || coarse.height < 8) return false;
+
+        // 整页以图为主（漫画/画册/整版插图）不还原：曲线会把照片压成硬调
+        PaperWhitener.Mask mask = PaperWhitener.analyze(img, Pipeline.MAX_PHOTO_RATIO_FOR_MIXED);
+        if (mask == null) return false;
+        PaperWhitener.AlphaMap alpha = new PaperWhitener.AlphaMap(mask, w, h);
+
+        GrayImage field = BackgroundFlattener.paperField(coarse, FIELD_DIVISOR);
+        BackgroundFlattener.normalize(img, field, (x, y, v, paper) -> {
+            int den = Math.max(paper, 96);
+            int n = (int) Math.min(255L, (255L * v) / den);
+            int out;
+            if (n >= WHITE) out = 255;
+            else if (n <= BLACK) out = 0;
+            else out = (n - BLACK) * 255 / (WHITE - BLACK);
+            float a = alpha.at(x, y);
+            if (a <= 0f) return out;
+            if (a >= 1f) return v;          // 照片内部一个像素都不动
+            return (int) Math.round(v * a + out * (1 - a));
+        });
+
+        removeSpecks(img, mask);
+        return true;
+    }
+
+    /**
+     * 剔掉孤立黑点：灰尘、墨渣、纸屑在归一化后会被放大成明显的黑点。
+     * 判据是 8 连通块很小（≤6 像素）且外接盒 ≤3×3——标点（句号、顿号）比这个大，
+     * 而笔画的任何一段都和主体相连，不会被当成孤立点。
+     */
+    private static void removeSpecks(GrayImage img, PaperWhitener.Mask mask) {
+        int w = img.width;
+        int h = img.height;
+        int cols = mask.cols;
+        int tile = PaperWhitener.TILE;
+        BitSet dark = new BitSet(w * h);
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            int tileRow = (y / tile) * cols;
+            for (int x = 0; x < w; x++) {
+                if ((img.data[row + x] & 0xFF) >= 220) continue;
+                if (mask.photo[tileRow + x / tile]) continue;
+                dark.set(row + x);
+            }
+        }
+        if (dark.isEmpty()) return;
+
+        BitSet seen = new BitSet(w * h);
+        int[] stack = new int[256];
+        int[] members = new int[256];
+        for (int start = dark.nextSetBit(0); start >= 0; start = dark.nextSetBit(start + 1)) {
+            if (seen.get(start)) continue;
+            int top = 0;
+            int count = 0;
+            int minX = Integer.MAX_VALUE;
+            int maxX = -1;
+            int minY = Integer.MAX_VALUE;
+            int maxY = -1;
+            stack[top++] = start;
+            seen.set(start);
+            while (top > 0) {
+                int p = stack[--top];
+                if (count == members.length) members = java.util.Arrays.copyOf(members, count * 2);
+                members[count++] = p;
+                int x = p % w;
+                int y = p / w;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int yy = y + dy;
+                    if (yy < 0 || yy >= h) continue;
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        int xx = x + dx;
+                        if (xx < 0 || xx >= w) continue;
+                        int q = yy * w + xx;
+                        if (!dark.get(q) || seen.get(q)) continue;
+                        if (top == stack.length) stack = java.util.Arrays.copyOf(stack, top * 2);
+                        stack[top++] = q;
+                        seen.set(q);
+                    }
+                }
+            }
+            if (count > SPECK_AREA) continue;
+            if (maxX - minX + 1 > SPECK_SIZE || maxY - minY + 1 > SPECK_SIZE) continue;
+            for (int i = 0; i < count; i++) img.data[members[i]] = (byte) 255;
+        }
+    }
+}

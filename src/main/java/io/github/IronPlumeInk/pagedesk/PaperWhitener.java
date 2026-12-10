@@ -16,6 +16,9 @@ package io.github.IronPlumeInk.pagedesk;
  *
  * 混合必须在压平那一遍里做完：alpha 只存在粗网格上（几十 KB），
  * 若先把原图整页复制一份再回贴，600dpi A4 每页要多占约 70MB。
+ *
+ * 掩膜本身（{@link #analyze}）与具体清理算法解耦：图文混排净化（{@link #clean}）和
+ * 印刷品还原（{@link PrintCleaner}）共用同一份"哪里是图"的判断。
  */
 public final class PaperWhitener {
 
@@ -64,18 +67,36 @@ public final class PaperWhitener {
     }
 
     /**
-     * @param maxPhotoRatio 图块覆盖率上限（0~1）。超过即认为整页以图为主，不动它。
-     * @return 是否真的压平了（整页都是图、或纸底本来就白，会返回 false）。
+     * 图块掩膜：粗网格上的"这块是不是图"和 0~1 的软边权重。
+     * 图文混排净化（{@link #clean}）与印刷还原（{@link PrintCleaner}）共用同一份掩膜。
      */
-    public static boolean clean(GrayImage img, double maxPhotoRatio) {
+    static final class Mask {
+        final int cols;
+        final int rows;
+        final boolean[] photo;
+        final float[] alpha;
+        final int photoTiles;
+        final int covered;
+
+        Mask(int cols, int rows, boolean[] photo, float[] alpha, int photoTiles, int covered) {
+            this.cols = cols;
+            this.rows = rows;
+            this.photo = photo;
+            this.alpha = alpha;
+            this.photoTiles = photoTiles;
+            this.covered = covered;
+        }
+    }
+
+    /**
+     * 只算掩膜，不动像素。
+     *
+     * @param maxPhotoRatio 图块覆盖率上限（0~1）；超过返回 null，表示整页以图为主。
+     */
+    static Mask analyze(GrayImage img, double maxPhotoRatio) {
         int w = img.width;
         int h = img.height;
-        if (w < TILE * 4 || h < TILE * 4) return false;
-
-        int paper = paperLevel(img);
-        if (paper < 110) return false;   // 整页偏暗，不是"纸 + 墨"结构
-        if (paper >= 250) return false;  // 纸已经够白，没必要重采样
-
+        if (w < TILE * 4 || h < TILE * 4) return null;
         int cols = (w + TILE - 1) / TILE;
         int rows = (h + TILE - 1) / TILE;
         int tiles = cols * rows;
@@ -122,30 +143,46 @@ public final class PaperWhitener {
             photo[i] = isPhoto;
             if (isPhoto) photoTiles++;
         }
-        // 一个图块都没标出来、纸又已经比较白：没什么可做的
-        if (photoTiles == 0 && paper > 225) return false;
 
         fillBoxes(photo, cols, rows);
         int covered = 0;
         for (boolean p : photo) if (p) covered++;
         // 覆盖过半说明整页就是一张图（漫画/封面/整版插图），别动
-        if (covered > tiles * maxPhotoRatio) return false;
+        if (covered > tiles * maxPhotoRatio) return null;
 
         // 软边只往图块内部收：往外扩会在每张图周围留一圈没刷白的灰环，
         // 而误检出来的零星图块会让整页纸面变得斑驳。代价是图块最外一格（32px）
         // 会被压掉一部分，照片边缘轻微提亮——这块本来也不送 OCR。
         float[] alpha = feather(photo, cols, rows, FEATHER);
         for (int i = 0; i < alpha.length; i++) if (!photo[i]) alpha[i] = 0f;
+        return new Mask(cols, rows, photo, alpha, photoTiles, covered);
+    }
+
+    /**
+     * @param maxPhotoRatio 图块覆盖率上限（0~1）。超过即认为整页以图为主，不动它。
+     * @return 是否真的压平了（整页都是图、或纸底本来就白，会返回 false）。
+     */
+    public static boolean clean(GrayImage img, double maxPhotoRatio) {
+        if (img.width < TILE * 4 || img.height < TILE * 4) return false;
+
+        int paper = paperLevel(img);
+        if (paper < 110) return false;   // 整页偏暗，不是"纸 + 墨"结构
+        if (paper >= 250) return false;  // 纸已经够白，没必要重采样
+
+        Mask m = analyze(img, maxPhotoRatio);
+        if (m == null) return false;
+        // 一个图块都没标出来、纸又已经比较白：没什么可做的
+        if (m.photoTiles == 0 && paper > 225) return false;
         if (Boolean.getBoolean("pagedesk.debug.clean")) {
             System.out.printf("[clean] 纸色=%d 图块=%d/%d 保护=%d/%d 网格=%dx%d%n",
-                    paper, photoTiles, tiles, covered, tiles, cols, rows);
+                    paper, m.photoTiles, m.cols * m.rows, m.covered, m.cols * m.rows, m.cols, m.rows);
         }
-
-        return BackgroundFlattener.flatten(img, true, new AlphaBlend(alpha, cols, rows, w, h));
+        return BackgroundFlattener.flatten(img, true,
+                new AlphaBlend(new AlphaMap(m, img.width, img.height)));
     }
 
     /** 纸色：全页亮度的 90 分位（降采样后统计，省时间）。 */
-    private static int paperLevel(GrayImage img) {
+    static int paperLevel(GrayImage img) {
         GrayImage s = img.width > 900 ? img.downscale(4) : img;
         int[] hist = new int[256];
         for (byte b : s.data) hist[b & 0xFF]++;
@@ -250,10 +287,10 @@ public final class PaperWhitener {
     }
 
     /**
-     * 把粗网格上的 alpha 双线性插值成整页软边，在压平那一遍里按 alpha 混回原值。
-     * 逐行缓存插值结果，避免每个像素重复算 4 次网格查表。
+     * 把粗网格上的 alpha 双线性插值成整页软边，逐行缓存，避免每个像素重复算 4 次网格查表。
+     * 返回 0 表示"整页随便压"，1 表示"原样保留"。
      */
-    private static final class AlphaBlend implements BackgroundFlattener.Blend {
+    static final class AlphaMap {
         private final float[] alpha;
         private final int cols;
         private final int rows;
@@ -262,25 +299,21 @@ public final class PaperWhitener {
         private final float[] row;
         private int rowY = -1;
 
-        AlphaBlend(float[] alpha, int cols, int rows, int w, int h) {
-            this.alpha = alpha;
-            this.cols = cols;
-            this.rows = rows;
+        AlphaMap(Mask m, int w, int h) {
+            this.alpha = m.alpha;
+            this.cols = m.cols;
+            this.rows = m.rows;
             this.w = w;
             this.h = h;
             this.row = new float[w];
         }
 
-        @Override
-        public int blend(int x, int y, int original, int flattened) {
+        float at(int x, int y) {
             if (y != rowY) {
                 fillRow(y);
                 rowY = y;
             }
-            double k = row[x];
-            if (k <= 0) return flattened;
-            if (k >= 1) return original;
-            return (int) Math.round(original * k + flattened * (1 - k));
+            return row[x];
         }
 
         private void fillRow(int y) {
@@ -297,6 +330,23 @@ public final class PaperWhitener {
                 double b = alpha[r1 * cols + c0] * (1 - wx) + alpha[r1 * cols + c1] * wx;
                 row[x] = (float) (a * (1 - wy) + b * wy);
             }
+        }
+    }
+
+    /** 压平时按软边把图块像素原样盖回去。 */
+    private static final class AlphaBlend implements BackgroundFlattener.Blend {
+        private final AlphaMap map;
+
+        AlphaBlend(AlphaMap map) {
+            this.map = map;
+        }
+
+        @Override
+        public int blend(int x, int y, int original, int flattened) {
+            double k = map.at(x, y);
+            if (k <= 0) return flattened;
+            if (k >= 1) return original;
+            return (int) Math.round(original * k + flattened * (1 - k));
         }
     }
 }

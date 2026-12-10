@@ -23,6 +23,60 @@ public final class BackgroundFlattener {
         int blend(int x, int y, int original, int flattened);
     }
 
+    /** 逐像素算子：给原值和"这一带纸底有多亮"，返回写回值。 */
+    @FunctionalInterface
+    interface PaperOp {
+        int apply(int x, int y, int original, int paper);
+    }
+
+    /** 粗网格上的局部纸底：块平均降采样后取局部最大值（纸是这一带最亮的东西）。 */
+    static GrayImage paperField(GrayImage coarse, int divisor) {
+        int radius = Math.max(1, coarse.width / divisor);
+        return toImage(maxFilter(coarse, radius), coarse.width, coarse.height);
+    }
+
+    /**
+     * 把粗网格纸底双线性放大，逐像素交给 op。
+     * 逐行插值、不生成整页背景图，600dpi A4 单页省下约 70MB 临时内存。
+     */
+    static void normalize(GrayImage img, GrayImage field, PaperOp op) {
+        int w = img.width;
+        int h = img.height;
+        int cw = field.width;
+        int ch = field.height;
+        int[] x0i = new int[w];
+        int[] x1i = new int[w];
+        double[] xw = new double[w];
+        for (int x = 0; x < w; x++) {
+            double gx = (w > 1) ? (double) x / (w - 1) * (cw - 1) : 0;
+            int i0 = (int) gx;
+            x0i[x] = i0;
+            x1i[x] = Math.min(i0 + 1, cw - 1);
+            xw[x] = gx - i0;
+        }
+        byte[] bg = field.data;
+        for (int y = 0; y < h; y++) {
+            double gy = (h > 1) ? (double) y / (h - 1) * (ch - 1) : 0;
+            int y0 = (int) gy;
+            int y1 = Math.min(y0 + 1, ch - 1);
+            double wy = gy - y0;
+            int r0 = y0 * cw;
+            int r1 = y1 * cw;
+            int rowOff = y * w;
+            for (int x = 0; x < w; x++) {
+                int a0 = bg[r0 + x0i[x]] & 0xFF;
+                int a1 = bg[r0 + x1i[x]] & 0xFF;
+                int b0 = bg[r1 + x0i[x]] & 0xFF;
+                int b1 = bg[r1 + x1i[x]] & 0xFF;
+                double top = a0 * (1 - xw[x]) + a1 * xw[x];
+                double bottom = b0 * (1 - xw[x]) + b1 * xw[x];
+                int paper = (int) Math.round(top * (1 - wy) + bottom * wy);
+                int v = img.data[rowOff + x] & 0xFF;
+                img.data[rowOff + x] = (byte) GrayImage.clamp(op.apply(x, y, v, paper));
+            }
+        }
+    }
+
     /** @return 是否真的执行了压平（偏暗页/均匀页会被跳过） */
     public static boolean flatten(GrayImage img) {
         return flatten(img, false, null);
@@ -62,52 +116,15 @@ public final class BackgroundFlattener {
         }
         if (mean < 40) return false;
 
-        int radius = Math.max(1, coarse.width / 40);
-        int cw = coarse.width;
-        int ch = coarse.height;
-        GrayImage background = toImage(maxFilter(coarse, radius), cw, ch);
-
-        // 逐行把粗网格双线性放大后直接做除法，不再生成整页 int[]/GrayImage 背景，
-        // 600dpi A4 单页因此省下约 70MB 临时内存。
-        int w = img.width;
-        int h = img.height;
-        int[] x0i = new int[w];
-        int[] x1i = new int[w];
-        double[] xw = new double[w];
-        for (int x = 0; x < w; x++) {
-            double gx = (w > 1) ? (double) x / (w - 1) * (cw - 1) : 0;
-            int i0 = (int) gx;
-            x0i[x] = i0;
-            x1i[x] = Math.min(i0 + 1, cw - 1);
-            xw[x] = gx - i0;
-        }
-        byte[] bg = background.data;
-        for (int y = 0; y < h; y++) {
-            double gy = (h > 1) ? (double) y / (h - 1) * (ch - 1) : 0;
-            int y0 = (int) gy;
-            int y1 = Math.min(y0 + 1, ch - 1);
-            double wy = gy - y0;
-            int r0 = y0 * cw;
-            int r1 = y1 * cw;
-            int rowOff = y * w;
-            for (int x = 0; x < w; x++) {
-                int a0 = bg[r0 + x0i[x]] & 0xFF;
-                int a1 = bg[r0 + x1i[x]] & 0xFF;
-                int b0 = bg[r1 + x0i[x]] & 0xFF;
-                int b1 = bg[r1 + x1i[x]] & 0xFF;
-                double top = a0 * (1 - xw[x]) + a1 * xw[x];
-                double bottom = b0 * (1 - xw[x]) + b1 * xw[x];
-                int den = (int) Math.round(top * (1 - wy) + bottom * wy);
-                den = Math.max(den, 96);
-                // 增益上限 1.6：极暗页强行拉到纯白会把淡墨笔画一起抬没，
-                // 那样 OCR 反而漏字，宁可留一点灰底。
-                int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
-                int v = img.data[rowOff + x] & 0xFF;
-                int flat = GrayImage.clamp((v * gain + 128) >> 8);
-                if (blend != null) flat = GrayImage.clamp(blend.blend(x, y, v, flat));
-                img.data[rowOff + x] = (byte) flat;
-            }
-        }
+        GrayImage background = paperField(coarse, 40);
+        normalize(img, background, (x, y, v, paper) -> {
+            int den = Math.max(paper, 96);
+            // 增益上限 1.6：极暗页强行拉到纯白会把淡墨笔画一起抬没，
+            // 那样 OCR 反而漏字，宁可留一点灰底。
+            int gain = Math.min(MAX_GAIN_Q, (255 << 8) / den);
+            int flat = GrayImage.clamp((v * gain + 128) >> 8);
+            return blend != null ? GrayImage.clamp(blend.blend(x, y, v, flat)) : flat;
+        });
         return true;
     }
 

@@ -10,7 +10,8 @@ package io.github.IronPlumeInk.pagedesk;
 public final class Pipeline {
 
     public record Options(boolean deskew, double maxAngle, boolean crop, boolean clean,
-                          boolean despeckle, double sharpen, String preset, boolean perspective) {
+                          boolean despeckle, double sharpen, String preset, boolean perspective,
+                          boolean print) {
     }
 
     public record Outcome(GrayImage image, double angle, double confidence, boolean rotated,
@@ -63,7 +64,7 @@ public final class Pipeline {
             }
         }
 
-        int fillLevel = Rotator.borderLevel(img);
+        int fillLevel = o.print() ? 255 : Rotator.borderLevel(img);
 
         if (o.deskew()) {
             SkewEstimator.Result r = SkewEstimator.estimate(img, o.maxAngle());
@@ -101,24 +102,30 @@ public final class Pipeline {
 
         boolean cleaned = false;
         // 写进 metrics 与控制台的"预设"：净化成功的混排页单独记 mixed，
-        // 否则会出现"预设=photo"和"压平(保护图块 …)"同行的自相矛盾。
+        // 印刷还原记 print，否则会出现"预设=photo"和"压平(保护图块 …)"同行的自相矛盾。
         String presetUsed = preset;
         if (o.clean()) {
             double photoRatio = stats.photoRatio();
-            // 门控看的是"用户显式指定的预置"，不是解析后的 preset：
-            // auto 会把照片块 >30% 的页解析成 photo，而那正是混排净化最该处理的一档。
-            boolean photoPreset = "photo".equals(o.preset());
-            if (photoRatio <= MAX_PHOTO_RATIO_FOR_CLEAN) {
-                cleaned = BackgroundFlattener.flatten(img);
-                if (!cleaned) note.append("压平跳过(偏暗或均匀页) ");
-            } else if (photoPreset || photoRatio > MAX_PHOTO_RATIO_FOR_MIXED) {
-                note.append(String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
+            if (o.print()) {
+                cleaned = PrintCleaner.clean(img);
+                if (cleaned) presetUsed = "print";
+                note.append(cleaned ? "印刷还原(纸底纯白) " : "印刷还原跳过(整页是图或偏暗) ");
             } else {
-                cleaned = PaperWhitener.clean(img, MAX_PHOTO_RATIO_FOR_MIXED);
-                if (cleaned) presetUsed = "mixed";
-                note.append(cleaned
-                        ? String.format("压平(保护图块 %.0f%%) ", photoRatio * 100)
-                        : String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
+                // 门控看的是"用户显式指定的预置"，不是解析后的 preset：
+                // auto 会把照片块 >30% 的页解析成 photo，而那正是混排净化最该处理的一档。
+                boolean photoPreset = "photo".equals(o.preset());
+                if (photoRatio <= MAX_PHOTO_RATIO_FOR_CLEAN) {
+                    cleaned = BackgroundFlattener.flatten(img);
+                    if (!cleaned) note.append("压平跳过(偏暗或均匀页) ");
+                } else if (photoPreset || photoRatio > MAX_PHOTO_RATIO_FOR_MIXED) {
+                    note.append(String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
+                } else {
+                    cleaned = PaperWhitener.clean(img, MAX_PHOTO_RATIO_FOR_MIXED);
+                    if (cleaned) presetUsed = "mixed";
+                    note.append(cleaned
+                            ? String.format("压平(保护图块 %.0f%%) ", photoRatio * 100)
+                            : String.format("含照片(%.0f%%),跳过压平 ", photoRatio * 100));
+                }
             }
         }
 
