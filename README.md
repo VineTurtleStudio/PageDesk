@@ -1,3 +1,17 @@
+<div align="center">
+
+🍇 **葡叶酱 · VineTurtle Studio**
+
+# PageDesk
+
+扫描件 / PDF / CBZ 逐页转图与自动扶正，为 OCR 准备干净页图
+
+`文档处理` · `现役` · `Java + Maven`
+
+</div>
+
+---
+
 # PageDesk
 
 扫描件/PDF/CBZ 逐页转图 + 自动扶正，目标是给 OCR 准备一张**版面可还原、字不吃掉**的灰度页图。
