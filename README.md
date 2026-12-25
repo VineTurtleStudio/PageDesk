@@ -8,6 +8,8 @@
 
 `文档处理` · `现役` · `Java + Maven`
 
+[![Build](https://github.com/VineTurtleStudio/PageDesk/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/VineTurtleStudio/PageDesk/actions/workflows/build.yml)
+
 </div>
 
 ---
@@ -567,6 +569,19 @@ java -jar pagedesk.jar -i photo.jpg -o out --perspective --layout
 
 ```bash
 mvn -B test-compile package
+```
+
+`SelfCheck` 的 classpath 分隔符由 JVM 按操作系统决定：Linux / macOS 用 `:`（bash / zsh），Windows 用 `;`（PowerShell / cmd）。
+
+Linux / macOS：
+
+```bash
+java -cp "target/pagedesk.jar:target/test-classes" io.github.IronPlumeInk.pagedesk.SelfCheck
+```
+
+Windows（PowerShell）：
+
+```powershell
 java -cp "target/pagedesk.jar;target/test-classes" io.github.IronPlumeInk.pagedesk.SelfCheck
 ```
 
@@ -628,3 +643,7 @@ shade 打成 fat jar（约 7.5MB）。**必须带 `ServicesResourceTransformer`*
 mvn -B package
 java -jar target/pagedesk.jar --help
 ```
+
+单 jar 是纯 Java（依赖均为纯 Java 实现、不含原生库），JDK 21+ 可在 Windows / macOS / Linux 上直接运行。
+
+CI（GitHub Actions）在 Ubuntu / Windows / macOS 三平台执行 `mvn -B test-compile package`，并运行 `SelfCheck` 校验输出包含 `SELF-CHECK PASS`（Ubuntu 另装 `fonts-noto-cjk` 作为样张中文字体的回退，并上传 `selfcheck.log`）。工作流已配置，首轮结果待 CI 验证。
